@@ -19,6 +19,10 @@ target_compile_options(truelens_native PRIVATE
     -Wno-unused-parameter
 )
 
+target_link_options(truelens_native PRIVATE
+    -Wl,-z,max-page-size=16384
+)
+
 find_library(log-lib log)
 target_link_libraries(truelens_native
     ${log-lib}

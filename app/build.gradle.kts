@@ -16,6 +16,11 @@ android {
     ndk {
       abiFilters += listOf("arm64-v8a")
     }
+    externalNativeBuild {
+      cmake {
+        arguments += listOf("-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
+      }
+    }
   }
 
   externalNativeBuild {
