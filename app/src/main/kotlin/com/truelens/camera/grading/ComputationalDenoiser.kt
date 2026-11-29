@@ -345,7 +345,9 @@ object ComputationalDenoiser {
             val luckyFrameGain = (1f / (1f + frameShake * 2.5f)).coerceIn(0.25f, 1.0f)
 
             // 3. Sub-Pixel Patch-Based Robust Wiener Merge (Super-Res bilinear alignment + zero ghosting!)
-            val baseTau = (temporalSigma * 1.85f + 5.5f).coerceIn(11f, 38f)
+            // Slightly wider baseTau ensures high-ISO stationary pixels in 6-8 frame bursts merge fully
+            // while true motion (large patch/chroma diff) still drops cleanly to zero via 1 / (1 + r^4).
+            val baseTau = (temporalSigma * 2.15f + 7.0f).coerceIn(14f, 46f)
 
             parallelForRows(h) { sy, ey ->
                 val invTileW = tileCols.toFloat() / w.toFloat()
@@ -484,15 +486,15 @@ object ComputationalDenoiser {
             }
         }
 
-        // 2. Measure true luminance noise sigma via Donoho Robust Wavelet MAD + ISO prior
+        // 2. Measure true luminance noise sigma via Donoho Robust Wavelet MAD + effective ISO prior
         val madSigma = estimateSpatialNoiseMad(yPlane, w, h)
-        val isoPrior = (4.5f + ((iso.coerceIn(100, 6400) - 100f) / 350f)).coerceIn(4.5f, 22f) /
+        val isoPrior = (5.0f + ((iso.coerceIn(100, 6400) - 100f) / 260f)).coerceIn(5.0f, 28f) /
             sqrt(mergedFrameCount.coerceAtLeast(1).toFloat())
-        // Combine measured MAD with ISO prior (never over-smooth crystal-clean bright shots,
-        // and always catch noisy high-ISO shots even if pre-blurred by sensor demosaicing!)
-        val sigmaNoise = maxOf(madSigma * 1.15f, isoPrior * 0.72f).coerceIn(3.5f, 28f)
+        // Combine measured MAD with effective ISO prior: stays gentle in crisp daylight (ISO 100),
+        // and decisively cleans high-ISO indoor/selfie grain clumps without waxy skin smoothing!
+        val sigmaNoise = maxOf(madSigma * 1.38f, isoPrior * 0.85f).coerceIn(3.8f, 34f)
 
-        // 3. STAGE A: 2-Scale Edge-Guided Chroma Pyramid (eliminates 1px..24px purple/green color blotches!)
+        // 3. STAGE A: 3-Scale Edge-Guided Chroma Pyramid (eliminates 1px..48px purple/green indoor color blotches!)
         denoiseChromaPyramid(yPlane, cbPlane, crPlane, w, h, sigmaNoise)
 
         // 4. STAGE B: Edge-Stopping À-Trous Wavelet Luminance Denoising (zero extra band allocations!)
@@ -513,24 +515,24 @@ object ComputationalDenoiser {
             val stride = strides[octaveIdx]
             val octaveScale = when (octaveIdx) {
                 0 -> 1.0f
-                1 -> 0.85f
-                else -> 0.70f
+                1 -> 0.88f
+                else -> 0.74f
             }
-            val rangeMid = (sigmaNoise * 2.15f * octaveScale + 5.5f).coerceIn(11f, 44f)
-            val rangeShadow = (rangeMid * 1.48f).coerceAtMost(58f)
+            val rangeMid = (sigmaNoise * 2.25f * octaveScale + 6.0f).coerceIn(12f, 52f)
+            val rangeShadow = (rangeMid * 1.52f).coerceAtMost(66f)
 
             aTrousEdgeSmooth(currentY, tmpBuf, nextSmoothY, w, h, stride, rangeMid, rangeShadow)
 
             // Thresholds per octave: strongest cleanup on fine/medium grain, gentler on coarse structure
             val threshBase = sigmaNoise * when (octaveIdx) {
-                0 -> 1.55f
-                1 -> 1.18f
-                else -> 0.82f
+                0 -> 1.65f
+                1 -> 1.28f
+                else -> 0.92f
             }
             val organicKeep = when (octaveIdx) {
-                0 -> 0.08f // 8% ultra-subtle organic micro-texture prevents waxy/plastic skin
-                1 -> 0.12f
-                else -> 0.25f
+                0 -> 0.06f // 6% subtle natural micro-texture prevents waxy/plastic skin
+                1 -> 0.10f
+                else -> 0.20f
             }
 
             // Accumulate shrunk detail band directly into yClean (saves 2x full-image FloatArrays!)
@@ -616,8 +618,10 @@ object ComputationalDenoiser {
             }
         }
 
-        val coringDeadZone = (sigmaNoise * 0.90f + 4.0f).coerceIn(5.5f, 18f)
-        val rlBlendStrength = 0.58f
+        // Conservative coring & RL blend: keeps high-contrast text/eyes crisp while subtle skin
+        // contours and scars NEVER receive dark halo outlines or artificial sharpening artifacts!
+        val coringDeadZone = (sigmaNoise * 1.15f + 5.5f).coerceIn(7.0f, 24f)
+        val rlBlendStrength = 0.34f
 
         parallelForRows(h) { sy, ey ->
             for (y in sy until ey) {
@@ -636,8 +640,8 @@ object ComputationalDenoiser {
                         abs(yc - yClean[row + xL]),
                         abs(yc - yClean[row + xR])
                     )
-                    val edgeGate = ((localSpan - coringDeadZone) / (coringDeadZone * 1.4f)).coerceIn(0f, 1f)
-                    val rlDelta = ((rlEst[idx] - yc) * rlBlendStrength * edgeGate).coerceIn(-16f, 16f)
+                    val edgeGate = ((localSpan - coringDeadZone) / (coringDeadZone * 1.5f)).coerceIn(0f, 1f)
+                    val rlDelta = ((rlEst[idx] - yc) * rlBlendStrength * edgeGate).coerceIn(-9f, 9f)
 
                     val yf = (yc + rlDelta).coerceIn(0f, 255f)
                     val cb = cbPlane[idx] - 128f
@@ -653,9 +657,10 @@ object ComputationalDenoiser {
     }
 
     /**
-     * 2-Scale Edge-Guided Chroma Denoising Pyramid:
-     * Downsamples chroma by 4x (on high-res photos) to kill wide 8-24px magenta/green shadow blotches,
-     * then edge-guided upsamples using the crisp full-resolution luminance Y plane so colors NEVER bleed!
+     * 3-Scale Edge-Guided Chroma Denoising Pyramid:
+     * Runs an ultra-coarse 1/8 scale pass on high-res indoor/high-ISO photos (49px footprint) to wipe out
+     * wide magenta/green ceiling & wall color clouds, followed by 1/4 scale (25px) and fine full-res radius-2,
+     * always edge-guided by full-resolution luminance Y so colors NEVER bleed across real edges!
      */
     private fun denoiseChromaPyramid(
         yPlane: FloatArray,
@@ -666,138 +671,37 @@ object ComputationalDenoiser {
         sigmaNoise: Float
     ) {
         val count = w * h
-        val edgeStopY = (30f + sigmaNoise * 0.9f).coerceIn(28f, 52f)
+        val edgeStopY = (30f + sigmaNoise * 0.95f).coerceIn(28f, 56f)
 
-        // Coarse scale (1/4 resolution) for removing wide color blotches on phone photos
+        // Ultra-coarse scale (1/8 resolution) on high-res indoor/high-ISO photos for wide 20-48px color blotches
+        if (maxOf(w, h) >= 1600 && minOf(w, h) >= 128 && sigmaNoise >= 6.5f) {
+            runCoarseChromaScalePass(
+                yPlane = yPlane,
+                cbPlane = cbPlane,
+                crPlane = crPlane,
+                w = w,
+                h = h,
+                scale = 8,
+                edgeStopY = edgeStopY,
+                shadowBlend = 0.84f,
+                midBlend = 0.68f
+            )
+        }
+
+        // Coarse scale (1/4 resolution on high-res, 1/2 on smaller images) for 8-24px color blotches
         if (w >= 64 && h >= 64) {
             val scale = if (maxOf(w, h) >= 1200) 4 else 2
-            val cw = (w / scale).coerceAtLeast(8)
-            val ch = (h / scale).coerceAtLeast(8)
-            val cCount = cw * ch
-            val cY = FloatArray(cCount)
-            val cCb = FloatArray(cCount)
-            val cCr = FloatArray(cCount)
-
-            // Box downsample Y, Cb, Cr
-            for (cy in 0 until ch) {
-                val fy0 = cy * scale
-                val fy1 = (fy0 + scale).coerceAtMost(h)
-                val cRow = cy * cw
-                for (cx in 0 until cw) {
-                    val fx0 = cx * scale
-                    val fx1 = (fx0 + scale).coerceAtMost(w)
-                    var sy = 0f; var scb = 0f; var scr = 0f; var n = 0
-                    for (fy in fy0 until fy1) {
-                        val fRow = fy * w
-                        for (fx in fx0 until fx1) {
-                            val fi = fRow + fx
-                            sy += yPlane[fi]
-                            scb += cbPlane[fi]
-                            scr += crPlane[fi]
-                            n++
-                        }
-                    }
-                    val inv = 1f / n.coerceAtLeast(1)
-                    cY[cRow + cx] = sy * inv
-                    cCb[cRow + cx] = scb * inv
-                    cCr[cRow + cx] = scr * inv
-                }
-            }
-
-            // Coarse separable joint-bilateral pass (radius 3 at 1/4 scale = ±12 full-res px = 25px footprint!)
-            val cCbTmp = FloatArray(cCount)
-            val cCrTmp = FloatArray(cCount)
-            val cCbOut = FloatArray(cCount)
-            val cCrOut = FloatArray(cCount)
-            val cRadius = 3
-            val cEdge = edgeStopY * 1.1f
-
-            for (y in 0 until ch) {
-                val row = y * cw
-                for (x in 0 until cw) {
-                    val idx = row + x
-                    val refY = cY[idx]
-                    var sCb = cCb[idx]; var sCr = cCr[idx]; var ws = 1f
-                    for (d in -cRadius..cRadius) {
-                        if (d == 0) continue
-                        val nx = (x + d).coerceIn(0, cw - 1)
-                        val ni = row + nx
-                        val dy = abs(cY[ni] - refY)
-                        if (dy < cEdge) {
-                            val wt = 1f - (dy / cEdge) * 0.72f
-                            sCb += cCb[ni] * wt
-                            sCr += cCr[ni] * wt
-                            ws += wt
-                        }
-                    }
-                    cCbTmp[idx] = sCb / ws
-                    cCrTmp[idx] = sCr / ws
-                }
-            }
-            for (y in 0 until ch) {
-                val row = y * cw
-                for (x in 0 until cw) {
-                    val idx = row + x
-                    val refY = cY[idx]
-                    var sCb = cCbTmp[idx]; var sCr = cCrTmp[idx]; var ws = 1f
-                    for (d in -cRadius..cRadius) {
-                        if (d == 0) continue
-                        val ny = (y + d).coerceIn(0, ch - 1)
-                        val ni = ny * cw + x
-                        val dy = abs(cY[ni] - refY)
-                        if (dy < cEdge) {
-                            val wt = 1f - (dy / cEdge) * 0.72f
-                            sCb += cCbTmp[ni] * wt
-                            sCr += cCrTmp[ni] * wt
-                            ws += wt
-                        }
-                    }
-                    cCbOut[idx] = sCb / ws
-                    cCrOut[idx] = sCr / ws
-                }
-            }
-
-            // Edge-Guided Joint-Bilateral Upsample back to full resolution!
-            // Uses full-res Y to weight the 4 nearest coarse neighbors -> ZERO color halo/bleed!
-            val invScale = 1f / scale.toFloat()
-            parallelForRows(h) { sy, ey ->
-                for (y in sy until ey) {
-                    val row = y * w
-                    val fcy = (y * invScale - 0.5f).coerceIn(0f, (ch - 1).toFloat())
-                    val cy0 = fcy.toInt()
-                    val cy1 = (cy0 + 1).coerceAtMost(ch - 1)
-                    val wy1 = fcy - cy0
-                    val wy0 = 1f - wy1
-                    for (x in 0 until w) {
-                        val idx = row + x
-                        val fy = yPlane[idx]
-                        val fcx = (x * invScale - 0.5f).coerceIn(0f, (cw - 1).toFloat())
-                        val cx0 = fcx.toInt()
-                        val cx1 = (cx0 + 1).coerceAtMost(cw - 1)
-                        val wx1 = fcx - cx0
-                        val wx0 = 1f - wx1
-
-                        val i00 = cy0 * cw + cx0
-                        val i10 = cy0 * cw + cx1
-                        val i01 = cy1 * cw + cx0
-                        val i11 = cy1 * cw + cx1
-
-                        val w00 = wx0 * wy0 / (1f + abs(cY[i00] - fy) * 0.08f)
-                        val w10 = wx1 * wy0 / (1f + abs(cY[i10] - fy) * 0.08f)
-                        val w01 = wx0 * wy1 / (1f + abs(cY[i01] - fy) * 0.08f)
-                        val w11 = wx1 * wy1 / (1f + abs(cY[i11] - fy) * 0.08f)
-                        val wTot = (w00 + w10 + w01 + w11).coerceAtLeast(1e-4f)
-
-                        val upCb = (cCbOut[i00] * w00 + cCbOut[i10] * w10 + cCbOut[i01] * w01 + cCbOut[i11] * w11) / wTot
-                        val upCr = (cCrOut[i00] * w00 + cCrOut[i10] * w10 + cCrOut[i01] * w01 + cCrOut[i11] * w11) / wTot
-
-                        // Blend strong coarse cleanup in flat/shadow areas, keep fine color fidelity on strong details
-                        val blend = if (fy < 100f) 0.85f else 0.72f
-                        cbPlane[idx] = cbPlane[idx] * (1f - blend) + upCb * blend
-                        crPlane[idx] = crPlane[idx] * (1f - blend) + upCr * blend
-                    }
-                }
-            }
+            runCoarseChromaScalePass(
+                yPlane = yPlane,
+                cbPlane = cbPlane,
+                crPlane = crPlane,
+                w = w,
+                h = h,
+                scale = scale,
+                edgeStopY = edgeStopY,
+                shadowBlend = 0.88f,
+                midBlend = 0.76f
+            )
         }
 
         // Fine full-resolution edge-aware chroma cleanup pass (radius 2)
@@ -849,6 +753,146 @@ object ComputationalDenoiser {
                     }
                     cbPlane[idx] = sCb / ws
                     crPlane[idx] = sCr / ws
+                }
+            }
+        }
+    }
+
+    private fun runCoarseChromaScalePass(
+        yPlane: FloatArray,
+        cbPlane: FloatArray,
+        crPlane: FloatArray,
+        w: Int,
+        h: Int,
+        scale: Int,
+        edgeStopY: Float,
+        shadowBlend: Float,
+        midBlend: Float
+    ) {
+        val cw = (w / scale).coerceAtLeast(8)
+        val ch = (h / scale).coerceAtLeast(8)
+        val cCount = cw * ch
+        val cY = FloatArray(cCount)
+        val cCb = FloatArray(cCount)
+        val cCr = FloatArray(cCount)
+
+        // Box downsample Y, Cb, Cr
+        for (cy in 0 until ch) {
+            val fy0 = cy * scale
+            val fy1 = (fy0 + scale).coerceAtMost(h)
+            val cRow = cy * cw
+            for (cx in 0 until cw) {
+                val fx0 = cx * scale
+                val fx1 = (fx0 + scale).coerceAtMost(w)
+                var sy = 0f; var scb = 0f; var scr = 0f; var n = 0
+                for (fy in fy0 until fy1) {
+                    val fRow = fy * w
+                    for (fx in fx0 until fx1) {
+                        val fi = fRow + fx
+                        sy += yPlane[fi]
+                        scb += cbPlane[fi]
+                        scr += crPlane[fi]
+                        n++
+                    }
+                }
+                val inv = 1f / n.coerceAtLeast(1)
+                cY[cRow + cx] = sy * inv
+                cCb[cRow + cx] = scb * inv
+                cCr[cRow + cx] = scr * inv
+            }
+        }
+
+        // Coarse separable joint-bilateral pass (radius 3 at 1/scale)
+        val cCbTmp = FloatArray(cCount)
+        val cCrTmp = FloatArray(cCount)
+        val cCbOut = FloatArray(cCount)
+        val cCrOut = FloatArray(cCount)
+        val cRadius = 3
+        val cEdge = edgeStopY * 1.1f
+
+        for (y in 0 until ch) {
+            val row = y * cw
+            for (x in 0 until cw) {
+                val idx = row + x
+                val refY = cY[idx]
+                var sCb = cCb[idx]; var sCr = cCr[idx]; var ws = 1f
+                for (d in -cRadius..cRadius) {
+                    if (d == 0) continue
+                    val nx = (x + d).coerceIn(0, cw - 1)
+                    val ni = row + nx
+                    val dy = abs(cY[ni] - refY)
+                    if (dy < cEdge) {
+                        val wt = 1f - (dy / cEdge) * 0.72f
+                        sCb += cCb[ni] * wt
+                        sCr += cCr[ni] * wt
+                        ws += wt
+                    }
+                }
+                cCbTmp[idx] = sCb / ws
+                cCrTmp[idx] = sCr / ws
+            }
+        }
+        for (y in 0 until ch) {
+            val row = y * cw
+            for (x in 0 until cw) {
+                val idx = row + x
+                val refY = cY[idx]
+                var sCb = cCbTmp[idx]; var sCr = cCrTmp[idx]; var ws = 1f
+                for (d in -cRadius..cRadius) {
+                    if (d == 0) continue
+                    val ny = (y + d).coerceIn(0, ch - 1)
+                    val ni = ny * cw + x
+                    val dy = abs(cY[ni] - refY)
+                    if (dy < cEdge) {
+                        val wt = 1f - (dy / cEdge) * 0.72f
+                        sCb += cCbTmp[ni] * wt
+                        sCr += cCrTmp[ni] * wt
+                        ws += wt
+                    }
+                }
+                cCbOut[idx] = sCb / ws
+                cCrOut[idx] = sCr / ws
+            }
+        }
+
+        // Edge-Guided Joint-Bilateral Upsample back to full resolution!
+        // Uses full-res Y to weight the 4 nearest coarse neighbors -> ZERO color halo/bleed!
+        val invScale = 1f / scale.toFloat()
+        parallelForRows(h) { sy, ey ->
+            for (y in sy until ey) {
+                val row = y * w
+                val fcy = (y * invScale - 0.5f).coerceIn(0f, (ch - 1).toFloat())
+                val cy0 = fcy.toInt()
+                val cy1 = (cy0 + 1).coerceAtMost(ch - 1)
+                val wy1 = fcy - cy0
+                val wy0 = 1f - wy1
+                for (x in 0 until w) {
+                    val idx = row + x
+                    val fy = yPlane[idx]
+                    val fcx = (x * invScale - 0.5f).coerceIn(0f, (cw - 1).toFloat())
+                    val cx0 = fcx.toInt()
+                    val cx1 = (cx0 + 1).coerceAtMost(cw - 1)
+                    val wx1 = fcx - cx0
+                    val wx0 = 1f - wx1
+
+                    val i00 = cy0 * cw + cx0
+                    val i10 = cy0 * cw + cx1
+                    val i01 = cy1 * cw + cx0
+                    val i11 = cy1 * cw + cx1
+
+                    val w00 = wx0 * wy0 / (1f + abs(cY[i00] - fy) * 0.08f)
+                    val w10 = wx1 * wy0 / (1f + abs(cY[i10] - fy) * 0.08f)
+                    val w01 = wx0 * wy1 / (1f + abs(cY[i01] - fy) * 0.08f)
+                    val w11 = wx1 * wy1 / (1f + abs(cY[i11] - fy) * 0.08f)
+                    val wTot = (w00 + w10 + w01 + w11).coerceAtLeast(1e-4f)
+
+                    val upCb = (cCbOut[i00] * w00 + cCbOut[i10] * w10 + cCbOut[i01] * w01 + cCbOut[i11] * w11) / wTot
+                    val upCr = (cCrOut[i00] * w00 + cCrOut[i10] * w10 + cCrOut[i01] * w01 + cCrOut[i11] * w11) / wTot
+
+                    // Blend strong coarse cleanup in flat/shadow areas, keep fine color fidelity on strong details
+                    val blend = if (fy < 105f) shadowBlend else midBlend
+                    cbPlane[idx] = cbPlane[idx] * (1f - blend) + upCb * blend
+                    crPlane[idx] = crPlane[idx] * (1f - blend) + upCr * blend
                 }
             }
         }

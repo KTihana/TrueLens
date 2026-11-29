@@ -339,6 +339,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val astroStyle = runCatching {
             AstroStyle.valueOf(appPrefs.getString("astroStyle", AstroStyle.PINPOINT_STARS.name)!!)
         }.getOrDefault(AstroStyle.PINPOINT_STARS)
+        val enhanceMode = runCatching {
+            com.truelens.camera.camera.EnhanceMode.valueOf(
+                appPrefs.getString("enhanceMode", com.truelens.camera.camera.EnhanceMode.CLEAN.name)!!
+            )
+        }.getOrDefault(com.truelens.camera.camera.EnhanceMode.CLEAN)
 
         val liveOn = appPrefs.getBoolean("livePhotoEnabled", false)
         livePhotoController.isEnabled = liveOn
@@ -354,6 +359,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 settings = state.settings.copy(
                     captureFormat = capFmt,
                     gridOverlay = grid,
+                    enhanceMode = enhanceMode,
                     trueLightAuto = appPrefs.getBoolean("trueLightAuto", false),
                     autoNightPromptEnabled = appPrefs.getBoolean("autoNightPromptEnabled", true),
                     qrScannerEnabled = appPrefs.getBoolean("qrScannerEnabled", true),
@@ -387,6 +393,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         appPrefs.edit()
             .putString("captureFormat", s.captureFormat.name)
             .putString("gridOverlay", s.gridOverlay.name)
+            .putString("enhanceMode", s.enhanceMode.name)
             .putBoolean("trueLightAuto", s.trueLightAuto)
             .putBoolean("autoNightPromptEnabled", s.autoNightPromptEnabled)
             .putBoolean("qrScannerEnabled", s.qrScannerEnabled)
@@ -2289,7 +2296,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             s.copy(enhanceMode = next)
         }
         val on = _uiState.value.settings.enhanceMode == com.truelens.camera.camera.EnhanceMode.CLEAN
-        showBanner(if (on) "Clean Look ON (4-Frame Sub-Pixel Burst & Wavelet Denoise)" else "Pure Zero-AI Optics (Default)")
+        showBanner(if (on) "Clean Look ON (Up to 8-Frame Burst & Zero-AI Denoise)" else "Single-Frame Pure Optics (Zero-AI)")
     }
 
     fun toggleOpticalHdr() {

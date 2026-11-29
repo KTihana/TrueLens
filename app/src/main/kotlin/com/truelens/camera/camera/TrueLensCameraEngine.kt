@@ -95,6 +95,7 @@ class TrueLensCameraEngine(
 
     private var lastTelemetryTime = 0L
     @Volatile private var lastLiveIso: Int = 200
+    @Volatile private var lastLiveEffectiveIso: Int = 200
     @Volatile private var lastLiveExpNs: Long = 16_666_666L
     @Volatile private var lastAfState: Int = CaptureResult.CONTROL_AF_STATE_INACTIVE
     @Volatile private var lastAeState: Int = CaptureResult.CONTROL_AE_STATE_INACTIVE
@@ -430,13 +431,13 @@ class TrueLensCameraEngine(
             val outputs = mutableListOf<Surface>()
             outputs.add(surface)
 
-            // High-capacity JPEG reader (maxImages = 10 + acquireNextImage drain loop):
-            // NEVER drops rapid shutter clicks or 5-frame Clean Look HDR+ bursts!
+            // High-capacity JPEG reader (maxImages = 14 + acquireNextImage drain loop):
+            // NEVER drops rapid shutter clicks or 8-frame Clean Look HDR+ bursts!
             jpegReader = ImageReader.newInstance(
                 lens.maxJpegSize.width,
                 lens.maxJpegSize.height,
                 ImageFormat.JPEG,
-                10
+                14
             ).apply {
                 setOnImageAvailableListener({ reader ->
                     while (true) {
@@ -1192,7 +1193,7 @@ class TrueLensCameraEngine(
         val flashWillFire = !lens.isFront && !isManualExposure && (
             settings.flashMode == FlashMode.ON ||
                 (settings.flashMode == FlashMode.AUTO &&
-                    (lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || lastLiveIso >= 640))
+                    (lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || lastLiveEffectiveIso >= 640))
             )
         if (flashWillFire && !precaptureDone) {
             runFlashPrecaptureOnHandler(device, session, settings) {
@@ -1222,16 +1223,23 @@ class TrueLensCameraEngine(
             !flashWillFire &&
             canBracketExposure
 
-        // Tier 2/3: Clean Look 4-frame Sub-Pixel HDR+ Burst when not in Optical HDR bracket
+        // Tier 2/3: Clean Look 6-to-8-frame Sub-Pixel HDR+ Burst when not in Optical HDR bracket
+        // (8 frames indoors / ISO >= 300 / front selfie lens -> 2.83x cleaner photon averaging with ZERO AI!)
         val useCleanBurst = wantJpeg &&
             !useOpticalHdr &&
             settings.enhanceMode == EnhanceMode.CLEAN &&
             !flashWillFire &&
             !isSlowManualShutter
 
+        val cleanBurstCount = if (lastLiveEffectiveIso >= 300 || lens.isFront) {
+            CLEAN_BURST_FRAMES_LOW_LIGHT
+        } else {
+            CLEAN_BURST_FRAMES_DAY
+        }
+
         val jpegCount = when {
             useOpticalHdr -> 3
-            useCleanBurst -> CLEAN_BURST_FRAMES
+            useCleanBurst -> cleanBurstCount
             wantJpeg -> 1
             else -> 0
         }
@@ -1342,9 +1350,10 @@ class TrueLensCameraEngine(
                             set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
                             set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(expNs, 16_666_666L))
                         }
-                        // For multi-frame burst: FAST NR runs at ~30fps burst speed (~130ms total!) AND
-                        // preserves real fine texture so our sub-pixel temporal Wiener merge beats single-frame HQ NR!
-                        if (job.isCleanBurst || job.isOpticalHdr) {
+                        // For 6-8 frame Clean Look bursts: FAST NR keeps ~30fps burst speed (~230ms total!)
+                        // while preserving real fine texture for our sub-pixel temporal Wiener merge.
+                        // 3-frame Optical HDR keeps HIGH_QUALITY NR from applyRequestParameters so every bracket starts ultra-clean!
+                        if (job.isCleanBurst) {
                             if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
                                 set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
                             }
@@ -1443,7 +1452,7 @@ class TrueLensCameraEngine(
     private fun scheduleJobWatchdogOnHandler(job: PendingCaptureJob) {
         val handler = backgroundHandler ?: return
         job.watchdogRunnable?.let { handler.removeCallbacks(it) }
-        val timeoutMs = if (job.isCleanBurst) 4500L else 3200L
+        val timeoutMs = if (job.isCleanBurst) 5500L else 3600L
         val watchdog = Runnable {
             if (job.finalized) return@Runnable
             if (job.jpegFrames.isNotEmpty() || job.rawImage != null) {
@@ -1568,9 +1577,14 @@ class TrueLensCameraEngine(
                         if (now - lastTelemetryTime >= 150L) {
                             lastTelemetryTime = now
                             val lens = activeLens ?: return
-                            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
+                            val rawIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
+                            val postRawBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                            } else null
+                            val effectiveIso = computeEffectiveIso(rawIso, postRawBoost)
                             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_666L
-                            lastLiveIso = iso
+                            lastLiveIso = rawIso
+                            lastLiveEffectiveIso = effectiveIso
                             lastLiveExpNs = expNs
                             val focusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
                             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
@@ -1578,7 +1592,7 @@ class TrueLensCameraEngine(
                                 afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
                             onTelemetry(
                                 LiveTelemetry(
-                                    iso = iso,
+                                    iso = effectiveIso,
                                     shutterSpeedNs = expNs,
                                     aperture = lens.aperture,
                                     focusDistanceDiopters = focusD,
@@ -1652,39 +1666,25 @@ class TrueLensCameraEngine(
             }
         }
 
-        // --- ZERO-AI PURE OPTICS (DEFAULT) vs OPTIONAL CLEAN ENHANCE ---
-        val useCleanEnhance = settings.enhanceMode == EnhanceMode.CLEAN
+        // --- ZERO-AI PURE OPTICS (100% NO OEM Face-AI, NO Beauty Filter, NO Edge Halo Sharpening) ---
         if (settings.zeroAiBypass) {
             builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
             builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
-            // Always disable OEM beauty/skin-smoothing face triggers
+            // Always disable OEM beauty/skin-smoothing face triggers (keeps scars & skin 100% authentic!)
             builder.set(
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE,
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
             )
-            if (useCleanEnhance) {
-                // Clean Enhance: hardware HQ noise reduction + EDGE_MODE_OFF (prevents OEM grain-amplifying sharpening halos;
-                // our scientific YCbCr chroma + wavelet + PSF deconvolution pass handles crispness cleanly!)
-                if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
-                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                } else if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
-                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-                }
-                if (supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
-                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                }
-            } else {
-                // Default Pure Zero-AI: zero artificial sharpening & minimal noise smearing
-                if (supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
-                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                } else if (supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
-                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-                }
-                if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
-                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
-                } else if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF)) {
-                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                }
+            // Always use clean hardware silicon ISP noise reduction (HIGH_QUALITY -> FAST) and NEVER
+            // MINIMAL/OFF on standard JPEGs (which dumped raw high-ISO Bayer snow into indoor shots!),
+            // while keeping EDGE_MODE_OFF so the OEM ISP NEVER hallucinates dark lines or sharpening halos!
+            if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            } else if (supportedNrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            }
+            if (supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
             }
             val hotPixelMode = if (isStillCapture && supportedHotPixelModes.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)) {
                 CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
@@ -1827,7 +1827,7 @@ class TrueLensCameraEngine(
         val grade = job.grade
         val lut = job.lut
         val settings = job.settings
-        val fallbackIso = lastLiveIso
+        val fallbackEffectiveIso = lastLiveEffectiveIso
         val fallbackExp = lastLiveExpNs
 
         ioExecutor.execute {
@@ -1850,7 +1850,15 @@ class TrueLensCameraEngine(
                     rawImage?.close()
                 }
 
-                val iso = primaryResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: fallbackIso
+                val rawIso = primaryResult?.get(CaptureResult.SENSOR_SENSITIVITY)
+                val postRawBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    primaryResult?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                } else null
+                val iso = if (rawIso != null) {
+                    computeEffectiveIso(rawIso, postRawBoost)
+                } else {
+                    fallbackEffectiveIso
+                }
                 val exp = primaryResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: fallbackExp
                 // 2. Save Clean / Optical HDR / Multi-Frame Sub-Pixel Burst / Ultra HDR JPEG + Full EXIF
                 val jpegDisplayName = "TrueLens_$stamp.jpg"
@@ -2333,7 +2341,21 @@ class TrueLensCameraEngine(
 
     companion object {
         private const val TAG = "TrueLensCameraEngine"
-        private const val CLEAN_BURST_FRAMES = 4
+        private const val CLEAN_BURST_FRAMES_DAY = 6
+        private const val CLEAN_BURST_FRAMES_LOW_LIGHT = 8
+
+        /**
+         * Computes true effective ISO = analog SENSOR_SENSITIVITY * (CONTROL_POST_RAW_SENSITIVITY_BOOST / 100).
+         * Qualcomm/Xiaomi HALs frequently report low analog ISO (e.g. 200) alongside 400%-800% digital post-RAW boost;
+         * including post-RAW boost ensures indoor noise estimation & EXIF reflect real sensor noise!
+         */
+        internal fun computeEffectiveIso(rawIso: Int, postRawBoost: Int?): Int {
+            val base = rawIso.coerceAtLeast(1)
+            val boost = (postRawBoost ?: 100).coerceIn(100, 3200)
+            return kotlin.math.round(base.toDouble() * boost.toDouble() / 100.0)
+                .toInt()
+                .coerceAtLeast(base)
+        }
 
         internal data class MeteringBounds(val left: Int, val top: Int, val width: Int, val height: Int)
 

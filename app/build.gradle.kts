@@ -11,8 +11,8 @@ android {
     applicationId = "com.truelens.camera"
     minSdk = 29
     targetSdk = 36
-    versionCode = 8
-    versionName = "3.3"
+    versionCode = 9
+    versionName = "3.4"
     ndk {
       abiFilters += listOf("arm64-v8a")
     }

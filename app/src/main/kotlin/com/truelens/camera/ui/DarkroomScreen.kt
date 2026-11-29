@@ -185,6 +185,8 @@ fun DarkroomScreen(
 
     // Pre-decoded in-memory page cache so adjacent photos are already in RAM before you swipe
     val pageBitmapCache = remember { LruCache<String, Bitmap>(7) }
+    // Full-resolution (up to 3600px / 12MP) cache loaded on-demand when pinching > 1.25x so zoomed text stays razor-sharp!
+    val fullResZoomCache = remember { LruCache<String, Bitmap>(2) }
     if (currentUri != null) {
         val srcBmp = state.darkroomSourceBitmap
         if (srcBmp != null && !srcBmp.isRecycled && pageBitmapCache.get(currentUri.toString()) == null) {
@@ -250,21 +252,21 @@ fun DarkroomScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Bar: Compact circular icons + single-line "Export" pill (NEVER wraps/breaks words!)
+        // Top Bar: Compact circular icons + single-line "Export" pill (fits 360dp phones with 45dp+ spare margin!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
+                .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
                         .background(Color(0x1EFFFFFF))
                         .clickable { onClose() },
@@ -274,12 +276,12 @@ fun DarkroomScreen(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back to Photos",
                         tint = Color.White,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(31.dp)
+                        .size(27.dp)
                         .clip(CircleShape)
                         .background(Color(0x14FFFFFF))
                         .clickable(enabled = state.canUndoDarkroom) { onUndo() },
@@ -289,12 +291,12 @@ fun DarkroomScreen(
                         imageVector = Icons.AutoMirrored.Filled.Undo,
                         contentDescription = "Undo",
                         tint = if (state.canUndoDarkroom) Color.White else Color.White.copy(alpha = 0.28f),
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(31.dp)
+                        .size(27.dp)
                         .clip(CircleShape)
                         .background(Color(0x14FFFFFF))
                         .clickable(enabled = state.canRedoDarkroom) { onRedo() },
@@ -304,13 +306,13 @@ fun DarkroomScreen(
                         imageVector = Icons.AutoMirrored.Filled.Redo,
                         contentDescription = "Redo",
                         tint = if (state.canRedoDarkroom) Color.White else Color.White.copy(alpha = 0.28f),
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val activeUri = state.darkroomSourceUri ?: state.lastCapturedPhoto?.jpegUri
@@ -318,7 +320,7 @@ fun DarkroomScreen(
                     val isFav = activeUri.toString() in favoriteSet
                     Box(
                         modifier = Modifier
-                            .size(31.dp)
+                            .size(27.dp)
                             .clip(CircleShape)
                             .background(if (isFav) TrueLensPalette.RecordCoral.copy(alpha = 0.25f) else Color(0x14FFFFFF))
                             .clickable {
@@ -330,12 +332,12 @@ fun DarkroomScreen(
                             imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                             contentDescription = "Favorite Photo",
                             tint = if (isFav) TrueLensPalette.RecordCoral else Color.White,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(31.dp)
+                            .size(27.dp)
                             .clip(CircleShape)
                             .background(if (state.darkroomLiveText != null) TrueLensPalette.AccentViolet.copy(alpha = 0.28f) else Color(0x14FFFFFF))
                             .clickable(enabled = !state.isTranslatingDarkroom) { onTranslatePhoto() },
@@ -345,20 +347,20 @@ fun DarkroomScreen(
                             CircularProgressIndicator(
                                 color = TrueLensPalette.AccentViolet,
                                 strokeWidth = 1.6.dp,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Default.Translate,
                                 contentDescription = "Translate Photo Text",
                                 tint = TrueLensPalette.AccentViolet,
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
                     Box(
                         modifier = Modifier
-                            .size(31.dp)
+                            .size(27.dp)
                             .clip(CircleShape)
                             .background(Color(0x14FFFFFF))
                             .clickable { showExifDialog = true },
@@ -368,12 +370,12 @@ fun DarkroomScreen(
                             imageVector = Icons.Default.Info,
                             contentDescription = "Photo EXIF Info",
                             tint = Color.White,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(31.dp)
+                            .size(27.dp)
                             .clip(CircleShape)
                             .background(Color(0x14FFFFFF))
                             .clickable {
@@ -390,12 +392,12 @@ fun DarkroomScreen(
                             imageVector = Icons.Default.Share,
                             contentDescription = "Share Photo",
                             tint = Color.White,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(31.dp)
+                            .size(27.dp)
                             .clip(CircleShape)
                             .background(Color(0x14FFFFFF))
                             .clickable { showDeleteConfirm = true },
@@ -405,30 +407,30 @@ fun DarkroomScreen(
                             imageVector = Icons.Default.Delete,
                             contentDescription = "Delete Photo",
                             tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(2.dp))
+                Spacer(modifier = Modifier.width(1.dp))
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Color.White)
                         .clickable(enabled = !state.isExportingDarkroom) { onExport() }
-                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (state.isExportingDarkroom) {
                         CircularProgressIndicator(
                             color = Color.Black,
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     } else {
                         Text(
                             text = "Export",
                             color = Color.Black,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false
@@ -510,12 +512,48 @@ fun DarkroomScreen(
                         }
                     }
 
-                    val pageBmp = if (isActiveEditedPage && displayBitmap != null && !displayBitmap.isRecycled) {
-                        displayBitmap
-                    } else {
-                        cachedPageBitmap
-                    }
                     val isCurrentPage = pageIdx == pagerState.currentPage
+                    val isUneditedActive = !isActiveEditedPage || showOriginal || (
+                        state.darkroomGrade.isNeutral &&
+                            state.darkroomVerticalTilt == 0f &&
+                            state.darkroomHorizontalTilt == 0f &&
+                            state.darkroomRotationDeg == 0f &&
+                            state.darkroomQuarterTurns == 0 &&
+                            !state.darkroomFlipHorizontal &&
+                            state.darkroomCropRatio == com.truelens.camera.camera.DarkroomCropRatio.ORIGINAL &&
+                            state.darkroomFrameStyle == com.truelens.camera.grading.ExportFrameStyle.NONE &&
+                            state.darkroomDateStamp == com.truelens.camera.grading.DateStampStyle.OFF
+                        )
+                    val wantFullRes = isCurrentPage && photoZoom > 1.25f && isUneditedActive && pageUri != null
+                    val fullResZoomBitmap by produceState<Bitmap?>(
+                        initialValue = if (wantFullRes) fullResZoomCache.get(pageUri.toString()) else null,
+                        pageUri,
+                        wantFullRes
+                    ) {
+                        if (!wantFullRes) {
+                            value = null
+                            return@produceState
+                        }
+                        val key = pageUri.toString()
+                        val existing = fullResZoomCache.get(key)
+                        if (existing != null && !existing.isRecycled) {
+                            value = existing
+                        } else {
+                            val hiRes = withContext(Dispatchers.IO) {
+                                ExifBitmapLoader.loadScaled(context, pageUri, 3600)
+                            }
+                            if (hiRes != null && !hiRes.isRecycled) {
+                                fullResZoomCache.put(key, hiRes)
+                            }
+                            value = hiRes
+                        }
+                    }
+
+                    val pageBmp = when {
+                        wantFullRes && fullResZoomBitmap != null && !fullResZoomBitmap!!.isRecycled -> fullResZoomBitmap
+                        isActiveEditedPage && displayBitmap != null && !displayBitmap.isRecycled -> displayBitmap
+                        else -> cachedPageBitmap
+                    }
 
                     Box(
                         modifier = Modifier

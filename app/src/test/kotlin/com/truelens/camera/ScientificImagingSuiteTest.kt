@@ -359,4 +359,87 @@ class ScientificImagingSuiteTest {
         assertTrue("scaleX must expand cleanly to ~1.333 (got ${scale.scaleX})", kotlin.math.abs(scale.scaleX - 1.3333f) < 0.01f)
         assertEquals(1.0f, scale.scaleY, 0.001f)
     }
+
+    @Test
+    fun effectiveIsoIncludesPostRawSensitivityBoost() {
+        assertEquals(800, com.truelens.camera.camera.TrueLensCameraEngine.computeEffectiveIso(200, 400))
+        assertEquals(400, com.truelens.camera.camera.TrueLensCameraEngine.computeEffectiveIso(400, 100))
+        assertEquals(320, com.truelens.camera.camera.TrueLensCameraEngine.computeEffectiveIso(320, null))
+        assertEquals(250, com.truelens.camera.camera.TrueLensCameraEngine.computeEffectiveIso(250, 50))
+    }
+
+    @Test
+    fun defaultEnhanceModeIsCleanWithZeroAiBypass() {
+        val defaults = com.truelens.camera.camera.ManualSettings()
+        assertEquals(com.truelens.camera.camera.EnhanceMode.CLEAN, defaults.enhanceMode)
+        assertTrue(defaults.zeroAiBypass)
+    }
+
+    @Test
+    fun subtleSkinContourIsNotDarkenedByDenoiserPsf() {
+        val w = 96
+        val h = 96
+        val pixels = IntArray(w * h)
+        val rng = java.util.Random(42L)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                // Smooth warm skin tone (~170, 132, 118) with a subtle +12 luma diagonal scar contour
+                val distToLine = kotlin.math.abs((x - y).toFloat())
+                val scarBump = if (distToLine <= 1.5f) 12 else 0
+                val nR = (rng.nextGaussian() * 14.0).toInt()
+                val nG = (rng.nextGaussian() * 12.0).toInt()
+                val nB = (rng.nextGaussian() * 16.0).toInt()
+                val r = (170 + scarBump + nR).coerceIn(0, 255)
+                val g = (132 + scarBump + nG).coerceIn(0, 255)
+                val b = (118 + scarBump + nB).coerceIn(0, 255)
+                pixels[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        fun measureFlatStd(arr: IntArray): Double {
+            var sum = 0.0
+            var sq = 0.0
+            var n = 0
+            for (y in 12 until 44) {
+                for (x in 52 until 84) {
+                    val c = arr[y * w + x]
+                    val yv = 0.2126 * ((c shr 16) and 0xFF) + 0.7152 * ((c shr 8) and 0xFF) + 0.0722 * (c and 0xFF)
+                    sum += yv; sq += yv * yv; n++
+                }
+            }
+            val mean = sum / n
+            return kotlin.math.sqrt((sq / n - mean * mean).coerceAtLeast(0.0))
+        }
+        val beforeStd = measureFlatStd(pixels)
+        com.truelens.camera.grading.ComputationalDenoiser.denoisePixelsInPlace(
+            pixels = pixels,
+            w = w,
+            h = h,
+            iso = 1600,
+            mergedFrameCount = 1
+        )
+        val afterStd = measureFlatStd(pixels)
+        assertTrue(
+            "High-ISO grain std must drop strongly (before=$beforeStd, after=$afterStd)",
+            afterStd < beforeStd * 0.45
+        )
+        // Verify NO artificial dark hair-like crease is carved next to the subtle scar ridge!
+        var flankSum = 0.0
+        var flankCount = 0
+        var minScarAreaLuma = 255.0
+        for (y in 20 until 76) {
+            for (dx in intArrayOf(-2, 2)) {
+                val x = (y + dx).coerceIn(4, w - 5)
+                val c = pixels[y * w + x]
+                val yv = 0.2126 * ((c shr 16) and 0xFF) + 0.7152 * ((c shr 8) and 0xFF) + 0.0722 * (c and 0xFF)
+                flankSum += yv
+                flankCount++
+                if (yv < minScarAreaLuma) minScarAreaLuma = yv
+            }
+        }
+        val flankMean = flankSum / flankCount
+        assertTrue(
+            "Subtle scar flank must never develop a dark sharpening halo (flankMean=$flankMean, minLuma=$minScarAreaLuma)",
+            flankMean >= 136.0 && minScarAreaLuma > 115.0
+        )
+    }
 }

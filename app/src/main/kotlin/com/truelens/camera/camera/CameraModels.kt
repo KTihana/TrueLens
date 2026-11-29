@@ -206,7 +206,7 @@ data class ManualSettings(
     val videoWbLocked: Boolean = false,
     val keepMusicPlaying: Boolean = true,
     val cinema180Shutter: Boolean = false,
-    val enhanceMode: EnhanceMode = EnhanceMode.OFF,
+    val enhanceMode: EnhanceMode = EnhanceMode.CLEAN,
     val qrScannerEnabled: Boolean = true,
     val liveTextEnabled: Boolean = true,
     val livePhotoEnabled: Boolean = false,
