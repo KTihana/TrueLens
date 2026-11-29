@@ -192,4 +192,171 @@ class ScientificImagingSuiteTest {
             edgeContrast > 160.0
         )
     }
+
+    @Test
+    fun measuredDualExposureGainMapDetectsRealUnclippedHighlightsAndProtectsShadows() {
+        val w = 128
+        val h = 128
+        // Underexposed (-1.75 EV) frame: bright sun disc in top-left (235, 230, 220), dark shadow bottom-right (12, 14, 16)
+        val under = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (x < 64 && y < 64) packRgb(235, 230, 220) else packRgb(12, 14, 16)
+        }
+        // Fused SDR output: bright top-left (245, 240, 232), lifted shadow bottom-right (70, 72, 76)
+        val sdr = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (x < 64 && y < 64) packRgb(245, 240, 232) else packRgb(70, 72, 76)
+        }
+
+        val (gain, gw, gh) = OpticalHdrEngine.computeMeasuredHighlightGainMap(under, sdr, w, h)
+        val sunGain = gain[(gh / 4) * gw + (gw / 4)]
+        val shadowGain = gain[(gh * 3 / 4) * gw + (gw * 3 / 4)]
+
+        assertTrue("Real unclipped -1.75 EV sun must yield strong HDR gain (> 0.65, got $sunGain)", sunGain > 0.65f)
+        assertTrue("Shadows must receive zero HDR highlight boost (got $shadowGain)", shadowGain < 0.02f)
+    }
+
+    @Test
+    fun liveTranslationTargetLanguageCatalogIsValid() {
+        val langs = com.truelens.camera.modes.LiveTranslationEngine.TARGET_LANGUAGES
+        assertTrue("Must offer at least 12 built-in target languages", langs.size >= 12)
+        assertTrue("English must be present", langs.any { it.code == "en" })
+        assertTrue("Croatian must be present", langs.any { it.code == "hr" })
+        assertEquals("DE", com.truelens.camera.modes.LiveTranslationEngine.languageShortLabel("de"))
+    }
+
+    @Test
+    fun aspectRatioCropBoundsMatchExactPortraitLandscapeAndXpanGeometry() {
+        // Portrait 3000x4000 (3:4) cropped to 16:9 portrait (9/16 = 0.5625)
+        val p169 = com.truelens.camera.grading.OpticalMath.computeAspectCropBounds(3000, 4000, 9f / 16f)!!
+        assertEquals(2250, p169.width)
+        assertEquals(4000, p169.height)
+        assertEquals(375, p169.left)
+        assertEquals(0, p169.top)
+
+        // Landscape 4000x3000 (4:3) adapts 16:9 mask to landscape 16:9 (4000x2250)
+        val l169 = com.truelens.camera.grading.OpticalMath.computeAspectCropBounds(4000, 3000, 9f / 16f)!!
+        assertEquals(4000, l169.width)
+        assertEquals(2250, l169.height)
+
+        // XPAN (65:24) stays wide panoramic even on portrait 3000x4000
+        val xpan = com.truelens.camera.grading.OpticalMath.computeAspectCropBounds(3000, 4000, 65f / 24f)!!
+        assertEquals(3000, xpan.width)
+        assertTrue("XPAN height should be ~1108 (got ${xpan.height})", xpan.height in 1105..1111)
+
+        // FULL returns null (no crop)
+        assertEquals(null, com.truelens.camera.grading.OpticalMath.computeAspectCropBounds(3000, 4000, null))
+    }
+
+    @Test
+    fun postHdrModeCleansNoiseWithoutDoubleFlatteningHighlights() {
+        val w = 96
+        val h = 96
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            if (x < w / 2) packRgb(245, 240, 230) else packRgb(40, 42, 44)
+        }
+        ComputationalDenoiser.denoisePixelsInPlace(
+            pixels = pixels,
+            w = w,
+            h = h,
+            iso = 400,
+            mergedFrameCount = 3,
+            postHdrMode = true
+        )
+        val brightSample = pixels[(h / 2) * w + (w / 4)]
+        val r = (brightSample shr 16) and 0xFF
+        assertTrue("Post-HDR polish must preserve bright highlights cleanly (got R=$r)", r >= 240)
+    }
+
+    @Test
+    fun deviceOrientationSnappingAndCaptureOrientationWorkForPortraitAndLandscape() {
+        // Hysteresis prevents jitter near 45° boundary (50° stays at 0°; 75° snaps to 90°)
+        assertEquals(0, com.truelens.camera.camera.TrueLensCameraEngine.snapDeviceOrientationDegrees(50, 0))
+        assertEquals(90, com.truelens.camera.camera.TrueLensCameraEngine.snapDeviceOrientationDegrees(75, 0))
+        assertEquals(270, com.truelens.camera.camera.TrueLensCameraEngine.snapDeviceOrientationDegrees(285, 0))
+
+        // Standard rear lens (sensorOrientation = 90): portrait -> 90, standard landscape (270) -> 0, right landscape (90) -> 180
+        assertEquals(90, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(90, 0, isFront = false))
+        assertEquals(0, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(90, 270, isFront = false))
+        assertEquals(180, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(90, 90, isFront = false))
+        assertEquals(270, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(90, 180, isFront = false))
+
+        // Standard front lens (sensorOrientation = 270): portrait -> 270, landscape (270) -> 0, landscape (90) -> 180
+        assertEquals(270, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(270, 0, isFront = true))
+        assertEquals(0, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(270, 270, isFront = true))
+        assertEquals(180, com.truelens.camera.camera.TrueLensCameraEngine.computeCaptureOrientation(270, 90, isFront = true))
+    }
+
+    @Test
+    fun zoomAwareTapToFocusProjectsInsideZoomedSensorCrop() {
+        // 4000x3000 active array at 2.0x zoom -> visible sensor crop is [1000..3000] x [750..2250]
+        // Tapping top-left (0.0, 0.0) at 2.0x zoom must land at (1000, 750), NOT (0, 0)!
+        val topLeft2x = com.truelens.camera.camera.TrueLensCameraEngine.computeZoomedMeteringBounds(
+            activeW = 4000,
+            activeH = 3000,
+            zoomRatio = 2.0f,
+            sensorNormX = 0.0f,
+            sensorNormY = 0.0f
+        )
+        assertEquals(1000, topLeft2x.left)
+        assertEquals(750, topLeft2x.top)
+
+        // Tapping center (0.5, 0.5) at 4.0x zoom stays centered at (2000, 1500) with tighter 4x-scaled metering box
+        val center4x = com.truelens.camera.camera.TrueLensCameraEngine.computeZoomedMeteringBounds(
+            activeW = 4000,
+            activeH = 3000,
+            zoomRatio = 4.0f,
+            sensorNormX = 0.5f,
+            sensorNormY = 0.5f
+        )
+        val cx = center4x.left + center4x.width / 2
+        val cy = center4x.top + center4x.height / 2
+        assertTrue("Center X should be ~2000 (got $cx)", kotlin.math.abs(cx - 2000) <= 2)
+        assertTrue("Center Y should be ~1500 (got $cy)", kotlin.math.abs(cy - 1500) <= 2)
+        assertTrue("4x zoomed metering width should be ~160 (got ${center4x.width})", center4x.width in 150..170)
+    }
+
+    @Test
+    fun darkroomSquareCropProducesExactCenteredSquare() {
+        val sq = com.truelens.camera.grading.OpticalMath.computeAspectCropBounds(
+            3000,
+            4000,
+            com.truelens.camera.camera.DarkroomCropRatio.SQUARE_1_1.widthOverHeight
+        )!!
+        assertEquals(3000, sq.width)
+        assertEquals(3000, sq.height)
+        assertEquals(0, sq.left)
+        assertEquals(500, sq.top)
+    }
+
+    @Test
+    fun binnedJpegSelectorPicks12MpBinnedOver50MpUnbinned() {
+        val sizes = listOf(
+            8160 to 6120, // 50MP unbinned (would hurt SNR & risk OOM!)
+            4080 to 3060, // 12.5MP 4-in-1 pixel-binned 4:3
+            3840 to 2160, // 8.3MP 16:9
+            1920 to 1080
+        )
+        val (w, h) = com.truelens.camera.camera.TrueLensCameraEngine.chooseOptimalBinnedDims(sizes)
+        assertEquals(4080, w)
+        assertEquals(3060, h)
+    }
+
+    @Test
+    fun gpuVideoCenterCropFills1080x1920WithoutLetterboxBars() {
+        // Standard 4:3 camera buffer (1440x1080, sensorOrientation=90 -> upright 1080x1440, ratio 0.75)
+        // rendered into 1080x1920 portrait video (ratio 0.5625) -> scaleX = 0.75 / 0.5625 = 1.333, scaleY = 1.0
+        val scale = com.truelens.camera.gl.AspectRatioMath.computeCenterCropScale(
+            bufferWidth = 1440,
+            bufferHeight = 1080,
+            sensorOrientationDeg = 90,
+            targetWidth = 1080,
+            targetHeight = 1920
+        )
+        assertTrue("scaleX must expand cleanly to ~1.333 (got ${scale.scaleX})", kotlin.math.abs(scale.scaleX - 1.3333f) < 0.01f)
+        assertEquals(1.0f, scale.scaleY, 0.001f)
+    }
 }

@@ -46,6 +46,32 @@ object AspectRatioMath {
     }
 
     /**
+     * Computes exact NDC center-crop fill scale so GPU-graded video recording fills 100% of
+     * [targetWidth] x [targetHeight] with true 1.0 pixel aspect ratio and ZERO black letterbox bars!
+     */
+    fun computeCenterCropScale(
+        bufferWidth: Int,
+        bufferHeight: Int,
+        sensorOrientationDeg: Int,
+        targetWidth: Int,
+        targetHeight: Int
+    ): QuadScale {
+        if (bufferWidth <= 0 || bufferHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+            return QuadScale(1f, 1f)
+        }
+        val rotated = (sensorOrientationDeg % 180) != 0
+        val camDispW = if (rotated) bufferHeight.toFloat() else bufferWidth.toFloat()
+        val camDispH = if (rotated) bufferWidth.toFloat() else bufferHeight.toFloat()
+        val camRatio = camDispW / camDispH
+        val targetRatio = targetWidth.toFloat() / targetHeight.toFloat()
+        return if (camRatio > targetRatio) {
+            QuadScale(scaleX = (camRatio / targetRatio).coerceIn(1.0f, 3.0f), scaleY = 1.0f)
+        } else {
+            QuadScale(scaleX = 1.0f, scaleY = (targetRatio / camRatio).coerceIn(1.0f, 3.0f))
+        }
+    }
+
+    /**
      * Picks the best supported preview size whose aspect ratio matches the still JPEG
      * capture size (WYSIWYG framing) while staying <= 1920px on the long edge for 60fps GL.
      */

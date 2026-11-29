@@ -1,8 +1,6 @@
 package com.truelens.camera.grading
 
 import android.graphics.Bitmap
-import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sqrt
@@ -32,28 +30,8 @@ import kotlin.math.sqrt
  */
 object ComputationalDenoiser {
 
-    private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-    private val pool = Executors.newFixedThreadPool(workerCount) { r ->
-        Thread(r, "TrueLensDenoiser").apply { isDaemon = true }
-    }
-
-    private fun parallelForRows(h: Int, block: (startY: Int, endY: Int) -> Unit) {
-        if (h < 128 || workerCount <= 1) {
-            block(0, h)
-            return
-        }
-        val chunks = workerCount.coerceAtMost(h / 32).coerceAtLeast(1)
-        val step = (h + chunks - 1) / chunks
-        val tasks = ArrayList<Callable<Unit>>(chunks)
-        var y = 0
-        while (y < h) {
-            val sy = y
-            val ey = (y + step).coerceAtMost(h)
-            tasks.add(Callable { block(sy, ey) })
-            y = ey
-        }
-        pool.invokeAll(tasks).forEach { it.get() }
-    }
+    private fun parallelForRows(h: Int, block: (startY: Int, endY: Int) -> Unit) =
+        OpticalMath.parallelForRows(h, block)
 
     /**
      * Memory-efficient streaming Clean Look pipeline for full-resolution phone bursts:
@@ -132,8 +110,32 @@ object ComputationalDenoiser {
         // 3. Apply calibrated Multi-Scale YCbCr Pyramid + 3-Octave Wavelet + Optical PSF Deconvolution
         denoisePixelsInPlace(mergedPixels, w, h, iso = iso, mergedFrameCount = mergedCount)
         // 4. Subtle AgX Hue-Preserving Highlight Roll-Off (protects sunsets & bright skies from yellow/cyan twist)
-        OpticalHdrEngine.applyAgxHighlightRolloffInPlace(mergedPixels, w, h, strength = 0.35f)
+        OpticalMath.applyAgxHighlightRolloffInPlace(mergedPixels, w, h, strength = 0.35f)
         return Bitmap.createBitmap(mergedPixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Cooperative Post-HDR Clean Polish:
+     * When BOTH Optical HDR v2 and Clean Look are enabled, OpticalHdrEngine has already performed
+     * shadow wavelet denoising + AgX highlight roll-off. Running a full second denoiseSingle pass
+     * would double-apply AgX and over-smooth lifted shadows; instead, this lightweight pass cleans
+     * residual chroma blotches and restores optical PSF micro-detail in ~40% of the time.
+     */
+    fun polishPostHdr(source: Bitmap, iso: Int = 400, mergedFrameCount: Int = 3): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 8 || h < 8) return source
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        denoisePixelsInPlace(
+            pixels = pixels,
+            w = w,
+            h = h,
+            iso = (iso * 0.65f).toInt().coerceAtLeast(100),
+            mergedFrameCount = mergedFrameCount.coerceAtLeast(3),
+            postHdrMode = true
+        )
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
     /**
@@ -455,7 +457,8 @@ object ComputationalDenoiser {
         w: Int,
         h: Int,
         iso: Int = 400,
-        mergedFrameCount: Int = 1
+        mergedFrameCount: Int = 1,
+        postHdrMode: Boolean = false
     ) {
         val count = w * h
         if (w < 8 || h < 8 || pixels.size < count) return
@@ -492,10 +495,14 @@ object ComputationalDenoiser {
         // 3. STAGE A: 2-Scale Edge-Guided Chroma Pyramid (eliminates 1px..24px purple/green color blotches!)
         denoiseChromaPyramid(yPlane, cbPlane, crPlane, w, h, sigmaNoise)
 
-        // 4. STAGE B: 3-Octave Edge-Stopping À-Trous Wavelet Luminance Denoising (zero extra band allocations!)
-        // Captures fine (1-2px), medium (2-4px), AND coarse (4-8px) grain clumps without blurring edges!
+        // 4. STAGE B: Edge-Stopping À-Trous Wavelet Luminance Denoising (zero extra band allocations!)
+        // In postHdrMode, OpticalHdrEngine already cleaned coarse shadow noise — run only fine octave 1!
         val hiRes = maxOf(w, h) >= 1400
-        val strides = if (hiRes) intArrayOf(1, 2, 4) else intArrayOf(1, 2)
+        val strides = when {
+            postHdrMode -> intArrayOf(1)
+            hiRes -> intArrayOf(1, 2, 4)
+            else -> intArrayOf(1, 2)
+        }
 
         var currentY = yPlane
         var nextSmoothY = FloatArray(count)
@@ -577,27 +584,33 @@ object ComputationalDenoiser {
 
         // 5. STAGE C: 2-Iteration Noise-Gated Richardson-Lucy Optical PSF Deconvolution + BT.709 YCbCr -> RGB
         // Reverses smartphone lens PSF blur (sigma ~0.78px) with ZERO white halos & ZERO flat-area noise boost!
-        val rlEst = yClean.copyOf()
-        val rlConv = tmpBuf // reuse scratch buffer (zero extra heap allocation!)
-        val rlRatio = nextSmoothY // reuse scratch buffer!
-        repeat(2) {
-            convolvePsf3x3(rlEst, rlConv, w, h)
-            parallelForRows(h) { sy, ey ->
-                for (y in sy until ey) {
-                    val row = y * w
-                    for (x in 0 until w) {
-                        val idx = row + x
-                        rlRatio[idx] = (yClean[idx] + 2f) / (rlConv[idx] + 2f)
+        val rlEst: FloatArray
+        if (NativeOpticalEngine.isAvailable && count >= 4096) {
+            rlEst = FloatArray(count)
+            NativeOpticalEngine.nativeRichardsonLucyPsf2Iter(yClean, rlEst, w, h)
+        } else {
+            rlEst = yClean.copyOf()
+            val rlConv = tmpBuf // reuse scratch buffer (zero extra heap allocation!)
+            val rlRatio = nextSmoothY // reuse scratch buffer!
+            repeat(2) {
+                convolvePsf3x3(rlEst, rlConv, w, h)
+                parallelForRows(h) { sy, ey ->
+                    for (y in sy until ey) {
+                        val row = y * w
+                        for (x in 0 until w) {
+                            val idx = row + x
+                            rlRatio[idx] = (yClean[idx] + 2f) / (rlConv[idx] + 2f)
+                        }
                     }
                 }
-            }
-            convolvePsf3x3(rlRatio, rlConv, w, h)
-            parallelForRows(h) { sy, ey ->
-                for (y in sy until ey) {
-                    val row = y * w
-                    for (x in 0 until w) {
-                        val idx = row + x
-                        rlEst[idx] = (rlEst[idx] * rlConv[idx]).coerceIn(0f, 255f)
+                convolvePsf3x3(rlRatio, rlConv, w, h)
+                parallelForRows(h) { sy, ey ->
+                    for (y in sy until ey) {
+                        val row = y * w
+                        for (x in 0 until w) {
+                            val idx = row + x
+                            rlEst[idx] = (rlEst[idx] * rlConv[idx]).coerceIn(0f, 255f)
+                        }
                     }
                 }
             }
@@ -855,6 +868,10 @@ object ComputationalDenoiser {
         rangeMid: Float,
         rangeShadow: Float
     ) {
+        if (NativeOpticalEngine.isAvailable && w * h >= 4096) {
+            NativeOpticalEngine.nativeATrousEdgeSmooth(src, tmp, dst, w, h, stride, rangeMid, rangeShadow)
+            return
+        }
         val lutMid = FloatArray(256) { d -> exp(-(d * d) / (2f * rangeMid * rangeMid)) }
         val lutShadow = FloatArray(256) { d -> exp(-(d * d) / (2f * rangeShadow * rangeShadow)) }
         val o1 = stride

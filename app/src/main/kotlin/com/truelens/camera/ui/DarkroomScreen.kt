@@ -9,6 +9,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -53,12 +55,15 @@ import android.widget.VideoView
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -97,13 +102,13 @@ private enum class DarkroomTab(val label: String, val icon: ImageVector) {
     PRESETS("Filters", Icons.Default.AutoAwesome),
     ADJUST("Adjust", Icons.Default.Tune),
     FRAME("Frame", Icons.Default.CropFree),
-    STRAIGHTEN("Straighten", Icons.Default.CropRotate)
+    STRAIGHTEN("Crop", Icons.Default.CropRotate)
 }
 
 /**
- * Editorial Darkroom Editor inspired by Reference Image #2:
+ * Editorial Darkroom Editor:
  * Clean white "Export" pill, rounded photo card, live graded photo-thumbnail preset strip,
- * single PrecisionTickRuler adjust bar, and pure-geometry Straighten controls.
+ * single PrecisionTickRuler adjust bar, offline photo translate, and full Crop / Rotate / Flip / Straighten.
  */
 @Composable
 fun DarkroomScreen(
@@ -112,6 +117,13 @@ fun DarkroomScreen(
     onSelectFilmstripUri: (Uri) -> Unit,
     onUpdateGrade: ((LightroomGrade) -> LightroomGrade) -> Unit,
     onUpdateKeystone: (vertical: Float, horizontal: Float, rotationDeg: Float) -> Unit,
+    onRotate90: () -> Unit = {},
+    onFlipHorizontal: () -> Unit = {},
+    onSelectCropRatio: (com.truelens.camera.camera.DarkroomCropRatio) -> Unit = {},
+    onTranslatePhoto: () -> Unit = {},
+    onSelectTranslateTargetLang: (String) -> Unit = {},
+    onToggleTranslateAutoOverlay: () -> Unit = {},
+    onCloseTranslation: () -> Unit = {},
     onSelectFrameStyle: (com.truelens.camera.grading.ExportFrameStyle) -> Unit,
     onSelectDateStamp: (com.truelens.camera.grading.DateStampStyle) -> Unit,
     onApplyPreset: (GradePreset) -> Unit,
@@ -124,7 +136,13 @@ fun DarkroomScreen(
     onExportLiveVideo: () -> Unit = {},
     onExport: () -> Unit
 ) {
-    BackHandler(onBack = onClose)
+    BackHandler {
+        if (state.darkroomLiveText != null) {
+            onCloseTranslation()
+        } else {
+            onClose()
+        }
+    }
     val context = LocalContext.current
     var showOriginal by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -224,6 +242,7 @@ fun DarkroomScreen(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -313,6 +332,29 @@ fun DarkroomScreen(
                             tint = if (isFav) TrueLensPalette.RecordCoral else Color.White,
                             modifier = Modifier.size(15.dp)
                         )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(31.dp)
+                            .clip(CircleShape)
+                            .background(if (state.darkroomLiveText != null) TrueLensPalette.AccentViolet.copy(alpha = 0.28f) else Color(0x14FFFFFF))
+                            .clickable(enabled = !state.isTranslatingDarkroom) { onTranslatePhoto() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (state.isTranslatingDarkroom) {
+                            CircularProgressIndicator(
+                                color = TrueLensPalette.AccentViolet,
+                                strokeWidth = 1.6.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = "Translate Photo Text",
+                                tint = TrueLensPalette.AccentViolet,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
@@ -1040,13 +1082,77 @@ fun DarkroomScreen(
                         .clip(RoundedCornerShape(20.dp))
                         .background(TrueLensPalette.GlassPanel)
                         .border(0.75.dp, TrueLensPalette.GlassBorder, RoundedCornerShape(20.dp))
-                        .padding(14.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Quick 90° Rotate + Flip + Aspect Ratio Crop Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (state.darkroomQuarterTurns != 0) TrueLensPalette.AccentViolet.copy(alpha = 0.25f) else Color(0x18FFFFFF))
+                                .border(0.75.dp, if (state.darkroomQuarterTurns != 0) TrueLensPalette.AccentViolet else Color.Transparent, RoundedCornerShape(10.dp))
+                                .clickable { onRotate90() }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Rotate90DegreesCw,
+                                contentDescription = "Rotate 90°",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text("90°", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (state.darkroomFlipHorizontal) TrueLensPalette.AccentViolet.copy(alpha = 0.25f) else Color(0x18FFFFFF))
+                                .border(0.75.dp, if (state.darkroomFlipHorizontal) TrueLensPalette.AccentViolet else Color.Transparent, RoundedCornerShape(10.dp))
+                                .clickable { onFlipHorizontal() }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Flip,
+                                contentDescription = "Flip Horizontal",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text("Flip", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        com.truelens.camera.camera.DarkroomCropRatio.entries.forEach { ratio ->
+                            val selected = state.darkroomCropRatio == ratio
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) TrueLensPalette.AccentViolet else Color(0x18FFFFFF))
+                                    .clickable { onSelectCropRatio(ratio) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = ratio.label,
+                                    color = if (selected) Color.Black else Color.White.copy(alpha = 0.85f),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+
                     when (straightenAxis) {
                         0 -> PrecisionTickRuler(
                             value = state.darkroomRotationDeg,
                             valueRange = -15f..15f,
-                            valueLabel = String.format(Locale.US, "Rotate  %+.1f°", state.darkroomRotationDeg),
+                            valueLabel = String.format(Locale.US, "Fine Rotate  %+.1f°", state.darkroomRotationDeg),
                             defaultValue = 0f,
                             onValueChange = { onUpdateKeystone(state.darkroomVerticalTilt, state.darkroomHorizontalTilt, it) }
                         )
@@ -1065,7 +1171,6 @@ fun DarkroomScreen(
                             onValueChange = { onUpdateKeystone(state.darkroomVerticalTilt, it, state.darkroomRotationDeg) }
                         )
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center
@@ -1079,7 +1184,7 @@ fun DarkroomScreen(
                                 fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                                 modifier = Modifier
                                     .clickable { straightenAxis = idx }
-                                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                                    .padding(horizontal = 14.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -1156,5 +1261,23 @@ fun DarkroomScreen(
             fallbackName = "TrueLens Photo",
             onDismiss = { showExifDialog = false }
         )
+    }
+
+    val darkTxt = state.darkroomLiveText
+    if (darkTxt != null) {
+        LiveTextTranslationSheet(
+            liveText = darkTxt,
+            translation = state.darkroomTranslation,
+            targetLanguageCode = state.liveTranslateTargetLang,
+            autoOverlayEnabled = state.liveTranslateAutoOverlay,
+            onSelectTargetLanguage = onSelectTranslateTargetLang,
+            onToggleAutoOverlay = onToggleTranslateAutoOverlay,
+            onCopyText = { label, text ->
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+            },
+            onClose = onCloseTranslation
+        )
+    }
     }
 }

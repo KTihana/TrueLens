@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Close
@@ -197,6 +198,13 @@ fun CameraScreen(
             onSelectFilmstripUri = { uri -> viewModel.openDarkroomForUri(uri) },
             onUpdateGrade = { viewModel.updateDarkroomGrade(it) },
             onUpdateKeystone = { v, h, r -> viewModel.updateDarkroomKeystone(v, h, r) },
+            onRotate90 = { viewModel.rotateDarkroom90() },
+            onFlipHorizontal = { viewModel.flipDarkroomHorizontal() },
+            onSelectCropRatio = { viewModel.setDarkroomCropRatio(it) },
+            onTranslatePhoto = { viewModel.translateDarkroomPhoto() },
+            onSelectTranslateTargetLang = { viewModel.setLiveTranslateTargetLang(it) },
+            onToggleTranslateAutoOverlay = { viewModel.toggleLiveTranslateAutoOverlay() },
+            onCloseTranslation = { viewModel.closeDarkroomTranslation() },
             onSelectFrameStyle = { viewModel.setDarkroomFrameStyle(it) },
             onSelectDateStamp = { viewModel.setDarkroomDateStamp(it) },
             onApplyPreset = { viewModel.applyDarkroomPreset(it) },
@@ -563,7 +571,10 @@ fun CameraScreen(
                                 onLivePhotoSampled = { bmp ->
                                     viewModel.onLivePhotoPreviewSample(bmp)
                                 }
-                            ).also { glSurfaceRef = it }
+                            ).also {
+                                glSurfaceRef = it
+                                viewModel.attachGlVideoSink(it)
+                            }
                         },
                         update = { glView ->
                             state.activeLens?.let { lens ->
@@ -602,6 +613,7 @@ fun CameraScreen(
                             )
                         },
                         onRelease = { glView ->
+                            viewModel.attachGlVideoSink(null)
                             viewModel.onPreviewSurfaceDestroyed()
                             glView.releaseRenderer()
                         }
@@ -878,35 +890,69 @@ fun CameraScreen(
                         )
                     }
 
-                    // Quick Top-Left Auto Low-Light Moon Pill (Toggleable via Auto Night!) & Top-Right LIVE Photo Pill
+                    // Quick Top-Left Pills (Night + 1-Tap Optical HDR) & Top-Right LIVE Photo Pill
                     if (!state.settings.friendMode && !showMoreModes && state.settings.shootingMode == ShootingMode.PHOTO) {
-                        if ((state.settings.autoNightPromptEnabled && state.isDarkLowLightScene) ||
+                        val showNightPill = (state.settings.autoNightPromptEnabled && state.isDarkLowLightScene) ||
                             state.settings.nightModeDuration != com.truelens.camera.camera.NightModeDuration.OFF
-                        ) {
-                            val nightActive = state.settings.nightModeDuration != com.truelens.camera.camera.NightModeDuration.OFF
+                        val showHdrPill = state.settings.opticalHdrEnabled
+                        if (showNightPill || showHdrPill) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
                                     .padding(10.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (nightActive) Color(0xDDFFD60A) else Color(0x88000000))
-                                    .clickable { viewModel.cycleNightModeDuration() }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.NightsStay,
-                                    contentDescription = "Night Mode",
-                                    tint = if (nightActive) Color.Black else Color(0xFFFFD60A),
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (nightActive) state.settings.nightModeDuration.label else "Night",
-                                    color = if (nightActive) Color.Black else Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                if (showNightPill) {
+                                    val nightActive = state.settings.nightModeDuration != com.truelens.camera.camera.NightModeDuration.OFF
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(if (nightActive) Color(0xDDFFD60A) else Color(0x88000000))
+                                            .clickable { viewModel.cycleNightModeDuration() }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.NightsStay,
+                                            contentDescription = "Night Mode",
+                                            tint = if (nightActive) Color.Black else Color(0xFFFFD60A),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (nightActive) state.settings.nightModeDuration.label else "Night",
+                                            color = if (nightActive) Color.Black else Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                if (showHdrPill) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Color(0xCC161124))
+                                            .border(0.85.dp, TrueLensPalette.AccentViolet.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                                            .clickable { viewModel.toggleOpticalHdr() }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AutoAwesome,
+                                            contentDescription = "Optical HDR Active",
+                                            tint = TrueLensPalette.AccentViolet,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "HDR",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -963,6 +1009,34 @@ fun CameraScreen(
                                 color = Color(0xFFFFD60A),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    // Non-blocking Optical HDR / Clean Burst Processing Indicator Pill
+                    val opticalLabel = state.opticalProcessingLabel
+                    if (opticalLabel != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = if (state.settings.histogram) 68.dp else 10.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xCC0D0E14))
+                                .border(0.75.dp, TrueLensPalette.AccentViolet.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = TrueLensPalette.AccentViolet,
+                                strokeWidth = 1.8.dp,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = opticalLabel,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -1221,12 +1295,35 @@ fun CameraScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.TextFields,
-                                        contentDescription = "Live Text Detected",
+                                        contentDescription = "Live Text & Translate",
                                         tint = Color(0xFFFFD60A),
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
+                        }
+
+                        // Automatic On-Screen In-App Live Translation AR Overlay + Compact Translation Card!
+                        val activeLiveTranslation = state.liveTranslation
+                        if (activeLiveTranslation != null &&
+                            state.settings.liveTextEnabled &&
+                            state.liveTranslateAutoOverlay &&
+                            !state.isLiveTextSheetOpen
+                        ) {
+                            LiveTranslationViewfinderOverlay(
+                                translation = activeLiveTranslation,
+                                targetLanguageCode = state.liveTranslateTargetLang,
+                                isFrozen = state.isLiveTranslationFrozen,
+                                frameWidthDp = frameWidthDp,
+                                frameHeightDp = frameHeightDp,
+                                onSelectTargetLanguage = { code -> viewModel.setLiveTranslateTargetLang(code) },
+                                onToggleFreeze = { viewModel.toggleLiveTranslationFreeze() },
+                                onCopyTranslation = { text ->
+                                    copyToClipboard(context, "Translation", text)
+                                },
+                                onOpenFullSheet = { viewModel.openLiveTextSheet() },
+                                onDismiss = { viewModel.dismissLiveTranslation() }
+                            )
                         }
                     }
 
@@ -1477,6 +1574,7 @@ fun CameraScreen(
                         QuickToolsSheet(
                             settings = state.settings,
                             lightingSceneLabel = state.lightAnalysis.scene.label.lowercase().replaceFirstChar { it.uppercase() },
+                            liveTranslateAutoOverlay = state.liveTranslateAutoOverlay,
                             onCycleFormat = { viewModel.cycleCaptureFormat() },
                             onCycleTimer = { viewModel.cycleTimerDuration() },
                             onCycleRatio = { viewModel.cycleAspectRatioMask() },
@@ -1494,6 +1592,7 @@ fun CameraScreen(
                             onCycleNightMode = { viewModel.cycleNightModeDuration() },
                             onToggleQrScanner = { viewModel.toggleQrScanner() },
                             onToggleLiveText = { viewModel.toggleLiveText() },
+                            onToggleLiveTranslateAutoOverlay = { viewModel.toggleLiveTranslateAutoOverlay() },
                             onToggleShutterSound = { viewModel.toggleShutterSound() },
                             onToggleFloatingShutter = { viewModel.toggleFloatingShutter() },
                             onToggleAudioMeter = { viewModel.toggleAudioMeter() },
@@ -1822,145 +1921,19 @@ fun CameraScreen(
             }
         }
 
-        // Feature #8: Translucent Live Text Inspector Sheet (Copy / Call / Open Link / Email / Translate)
+        // Feature #8: 100% In-App Live Text & Instant On-Device Translation Sheet (NO external browser!)
         val liveText = state.detectedLiveText
         if (state.isLiveTextSheetOpen && liveText != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xA6000000))
-                    .pointerInput(Unit) { detectTapGestures { viewModel.closeLiveTextSheet() } },
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(16.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xF212131A))
-                        .border(0.75.dp, TrueLensPalette.GlassBorder, RoundedCornerShape(24.dp))
-                        .pointerInput(Unit) { detectTapGestures { } }
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.TextFields,
-                                contentDescription = null,
-                                tint = Color(0xFFFFD60A),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Live Text (${liveText.lineCount} lines)",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = Color.White.copy(alpha = 0.75f),
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { viewModel.closeLiveTextSheet() }
-                        )
-                    }
-
-                    SelectionContainer {
-                        Text(
-                            text = liveText.fullText,
-                            color = Color.White.copy(alpha = 0.92f),
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(140.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0xFF0A0B0F))
-                                .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GlassChip(
-                            text = "Copy All",
-                            accent = Color(0xFFFFD60A),
-                            active = true,
-                            onClick = {
-                                copyToClipboard(context, "Live Text", liveText.fullText)
-                                viewModel.closeLiveTextSheet()
-                            }
-                        )
-                        if (liveText.firstUrl != null) {
-                            GlassChip(
-                                text = "Open Link",
-                                accent = TrueLensPalette.AccentViolet,
-                                active = true,
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(liveText.firstUrl)))
-                                    }
-                                    viewModel.closeLiveTextSheet()
-                                }
-                            )
-                        }
-                        if (liveText.firstPhone != null) {
-                            GlassChip(
-                                text = "Call",
-                                accent = Color(0xFF34D399),
-                                active = true,
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${liveText.firstPhone}")))
-                                    }
-                                    viewModel.closeLiveTextSheet()
-                                }
-                            )
-                        }
-                        if (liveText.firstEmail != null) {
-                            GlassChip(
-                                text = "Email",
-                                accent = Color.White,
-                                active = false,
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${liveText.firstEmail}")))
-                                    }
-                                    viewModel.closeLiveTextSheet()
-                                }
-                            )
-                        }
-                        GlassChip(
-                            text = "Translate",
-                            accent = Color.White,
-                            active = false,
-                            onClick = {
-                                val encoded = Uri.encode(liveText.fullText.take(400))
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://translate.google.com/?sl=auto&tl=en&text=$encoded"))
-                                    )
-                                }
-                                viewModel.closeLiveTextSheet()
-                            }
-                        )
-                    }
-                }
-            }
+            LiveTextTranslationSheet(
+                liveText = liveText,
+                translation = state.liveTranslation,
+                targetLanguageCode = state.liveTranslateTargetLang,
+                autoOverlayEnabled = state.liveTranslateAutoOverlay,
+                onSelectTargetLanguage = { code -> viewModel.setLiveTranslateTargetLang(code) },
+                onToggleAutoOverlay = { viewModel.toggleLiveTranslateAutoOverlay() },
+                onCopyText = { label, text -> copyToClipboard(context, label, text) },
+                onClose = { viewModel.closeLiveTextSheet() }
+            )
         }
 
         // Full-Screen Shutter Capture Flash + Front Camera Warm Soft-Ring Screen Flash
@@ -1971,12 +1944,29 @@ fun CameraScreen(
         ) {
             Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.55f)))
         }
+        // Retina-style Warm Front Screen Flash: boosts display brightness to 100% max & restores cleanly!
+        DisposableEffect(state.showFrontScreenFlash) {
+            val window = (context as? android.app.Activity)?.window
+            val prevBrightness = window?.attributes?.screenBrightness ?: -1f
+            if (state.showFrontScreenFlash && window != null) {
+                val lp = window.attributes
+                lp.screenBrightness = 1.0f
+                window.attributes = lp
+            }
+            onDispose {
+                if (state.showFrontScreenFlash && window != null) {
+                    val lp = window.attributes
+                    lp.screenBrightness = prevBrightness
+                    window.attributes = lp
+                }
+            }
+        }
         AnimatedVisibility(
             visible = state.showFrontScreenFlash,
             enter = fadeIn(),
             exit = fadeOut()
         ) {
-            Box(modifier = Modifier.fillMaxSize().background(Color(0xFFFFF8EE)))
+            Box(modifier = Modifier.fillMaxSize().background(Color(0xFFFFF4E6)))
         }
     }
 }
@@ -2021,7 +2011,7 @@ private fun handleQrCodeAction(context: Context, qr: com.truelens.camera.modes.D
 }
 
 @Composable
-private fun GlassChip(
+internal fun GlassChip(
     text: String,
     accent: Color,
     active: Boolean,

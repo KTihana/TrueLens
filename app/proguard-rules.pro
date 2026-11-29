@@ -1,23 +1,10 @@
 # TrueLens R8 / ProGuard rules
-
-# Preserve Kotlinx Serialization models & generated serializers
 -keepattributes *Annotation*, InnerClasses
--dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** {
-    *** Companion;
-}
--keepclasseswithmembers class kotlinx.serialization.json.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep,includedescriptorclasses class com.truelens.camera.**$$serializer { *; }
--keepclassmembers class com.truelens.camera.** {
-    *** Companion;
-}
--keepclasseswithmembers class com.truelens.camera.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
 
-# Preserve ML Kit Pose & Subject Segmentation JNI classes
+# Preserve TrueLens C++17 ARM64 NEON JNI native bridge
+-keep class com.truelens.camera.grading.NativeOpticalEngine { *; }
+
+# Preserve ML Kit Pose, Translate, Language ID, Barcode, Text & Subject Segmentation JNI classes
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.internal.mlkit_** { *; }
 -dontwarn com.google.mlkit.**

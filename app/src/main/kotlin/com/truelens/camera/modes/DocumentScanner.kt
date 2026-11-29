@@ -153,20 +153,15 @@ object DocumentScanner {
     }
 
     private fun saveAsJpeg(context: Context, bitmap: Bitmap, fileName: String): Uri? {
-        return try {
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            context.contentResolver.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
-            uri
-        } catch (_: Exception) {
-            null
-        }
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        return com.truelens.camera.camera.MediaStorePhotoSaver.saveJpegBytes(
+            context = context,
+            bytes = out.toByteArray(),
+            displayName = fileName,
+            exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                softwareTag = "TrueLens Document Scan"
+            )
+        )
     }
 }

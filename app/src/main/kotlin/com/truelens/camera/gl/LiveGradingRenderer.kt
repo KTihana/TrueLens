@@ -2,6 +2,9 @@ package com.truelens.camera.gl
 
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
@@ -109,6 +112,75 @@ class LiveGradingRenderer(
 
     private var viewportW = 1080
     private var viewportH = 1920
+
+    // Dual-Surface EGL Video Recording state (renders live GPU grade + Super Steady directly to MediaRecorder!)
+    private var videoEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var videoEncW: Int = 1080
+    private var videoEncH: Int = 1920
+    @Volatile var videoPaused: Boolean = false
+
+    fun attachVideoSurfaceOnGlThread(surface: Surface, width: Int, height: Int): Boolean {
+        detachVideoSurfaceOnGlThread()
+        return try {
+            val display = EGL14.eglGetCurrentDisplay()
+            val ctx = EGL14.eglGetCurrentContext()
+            if (display == EGL14.EGL_NO_DISPLAY || ctx == EGL14.EGL_NO_CONTEXT) return false
+
+            val cfgId = IntArray(1)
+            val attrs = if (EGL14.eglQueryContext(display, ctx, EGL14.EGL_CONFIG_ID, cfgId, 0)) {
+                intArrayOf(EGL14.EGL_CONFIG_ID, cfgId[0], EGL14.EGL_NONE)
+            } else {
+                intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    0x3142, 1,
+                    EGL14.EGL_NONE
+                )
+            }
+            val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+            val num = IntArray(1)
+            if (!EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, num, 0) ||
+                num[0] <= 0 || configs[0] == null
+            ) {
+                return false
+            }
+            val eglSurf = EGL14.eglCreateWindowSurface(
+                display,
+                configs[0],
+                surface,
+                intArrayOf(EGL14.EGL_NONE),
+                0
+            )
+            if (eglSurf == null || eglSurf == EGL14.EGL_NO_SURFACE) return false
+            videoEglSurface = eglSurf
+            videoEncW = width.coerceAtLeast(16)
+            videoEncH = height.coerceAtLeast(16)
+            videoPaused = false
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "GPU video EGL surface attach failed — will fall back cleanly: ${e.message}")
+            detachVideoSurfaceOnGlThread()
+            false
+        }
+    }
+
+    fun detachVideoSurfaceOnGlThread() {
+        val surf = videoEglSurface
+        videoEglSurface = EGL14.EGL_NO_SURFACE
+        videoPaused = false
+        if (surf != EGL14.EGL_NO_SURFACE) {
+            try {
+                val display = EGL14.eglGetCurrentDisplay()
+                if (display != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglDestroySurface(display, surf)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.03f, 0.03f, 0.04f, 1.0f)
@@ -291,6 +363,11 @@ class LiveGradingRenderer(
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
 
+        // Real-Time 60fps GPU-Graded + Super Steady Stabilized Video Recording pass (WYSIWYG MP4!)
+        if (videoEglSurface != EGL14.EGL_NO_SURFACE && !videoPaused) {
+            renderGradedFrameToVideoSurface(st.timestamp)
+        }
+
         // Lightweight GPU-rendered histogram sampling every 220ms (zero extra Camera2 stream!)
         val now = System.currentTimeMillis()
         val histCb = onHistogramSampled
@@ -318,6 +395,65 @@ class LiveGradingRenderer(
         if (livePhotoSamplingEnabled && liveCb != null && now - lastLivePhotoSampleMs >= 100L) {
             lastLivePhotoSampleMs = now
             sampleDownscaledBitmap(quadScale, targetLongEdge = 480, callback = liveCb)
+        }
+    }
+
+    /**
+     * Renders the exact live GLSL grade, halation, light leaks, grain, VHS retro, cinematic bokeh,
+     * and Super Steady Gyro Stabilization into MediaRecorder's EGL surface with zero HUD overlays!
+     */
+    private fun renderGradedFrameToVideoSurface(frameTimestampNs: Long) {
+        val vSurf = videoEglSurface
+        if (vSurf == EGL14.EGL_NO_SURFACE || programId == 0) return
+        val display = EGL14.eglGetCurrentDisplay()
+        val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        val prevCtx = EGL14.eglGetCurrentContext()
+        if (display == EGL14.EGL_NO_DISPLAY || prevCtx == EGL14.EGL_NO_CONTEXT) return
+
+        try {
+            if (!EGL14.eglMakeCurrent(display, vSurf, vSurf, prevCtx)) return
+            GLES20.glViewport(0, 0, videoEncW, videoEncH)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            val encScale = AspectRatioMath.computeCenterCropScale(
+                bufferWidth = bufferWidth,
+                bufferHeight = bufferHeight,
+                sensorOrientationDeg = sensorOrientationDeg,
+                targetWidth = videoEncW,
+                targetHeight = videoEncH
+            )
+            GLES20.glUseProgram(programId)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glUniform2f(uQuadScaleLoc, encScale.scaleX, encScale.scaleY)
+            GLES20.glUniform2f(uTexelSizeLoc, 1.0f / videoEncW, 1.0f / videoEncH)
+            // Keep HUD tools strictly OFF on recorded video while baking all color/bokeh/stabilizer FX!
+            GLES20.glUniform1f(uFocusPeakingLoc, 0f)
+            GLES20.glUniform1f(uZebrasLoc, 0f)
+            GLES20.glUniform1f(uMacroLoupeLoc, 0f)
+            GLES20.glUniform1f(uSplitPosLoc, -1f)
+
+            val posLoc = GLES20.glGetAttribLocation(programId, "aPosition")
+            val texLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
+            quadVertices.position(0)
+            GLES20.glEnableVertexAttribArray(posLoc)
+            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            quadVertices.position(2)
+            GLES20.glEnableVertexAttribArray(texLoc)
+            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(posLoc)
+            GLES20.glDisableVertexAttribArray(texLoc)
+
+            val ptsNs = if (frameTimestampNs > 0L) frameTimestampNs else System.nanoTime()
+            EGLExt.eglPresentationTimeANDROID(display, vSurf, ptsNs)
+            EGL14.eglSwapBuffers(display, vSurf)
+        } catch (e: Exception) {
+            Log.w(TAG, "GPU video frame encode error: ${e.message}")
+        } finally {
+            EGL14.eglMakeCurrent(display, prevDraw, prevRead, prevCtx)
+            GLES20.glViewport(0, 0, viewportW, viewportH)
         }
     }
 
@@ -396,6 +532,7 @@ class LiveGradingRenderer(
     }
 
     fun release() {
+        detachVideoSurfaceOnGlThread()
         outputSurface?.release()
         outputSurface = null
         surfaceTexture?.release()

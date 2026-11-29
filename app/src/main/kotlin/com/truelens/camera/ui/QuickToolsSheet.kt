@@ -14,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
@@ -32,8 +34,7 @@ import androidx.compose.material.icons.filled.RawOn
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -48,13 +49,19 @@ import com.truelens.camera.camera.NightModeDuration
 import com.truelens.camera.grading.DateStampStyle
 
 /**
- * Translucent 4-column Camera Tools grid (4 balanced rows, 16 clean options).
- * Pure Zero-AI optics is ALWAYS default; optional Clean Enhance gives gentle denoise & clarity!
+ * Translucent 4-column Camera Tools grid (6 balanced 4-tile rows, organized by workflow):
+ * Row 1: Image Quality & HDR (Optical HDR, Clean Look, Ultra HDR, Format)
+ * Row 2: Framing & Timing (Ratio, Timer, Grid, Level)
+ * Row 3: Night & Capture (Night, Live Photo, Burst, Auto Night)
+ * Row 4: Smart Vision & Hands-Free (QR Scan, Live Text, Auto Translate, Hands-Free)
+ * Row 5: Pro Assist & Metering (Focus Edge, Histogram, Auto Light, dB Meter)
+ * Row 6: Camera Preferences (Selfie, Date Stamp, Shutter, Float Btn)
  */
 @Composable
 fun QuickToolsSheet(
     settings: ManualSettings,
     lightingSceneLabel: String,
+    liveTranslateAutoOverlay: Boolean = true,
     onCycleFormat: () -> Unit,
     onCycleTimer: () -> Unit,
     onCycleRatio: () -> Unit,
@@ -72,6 +79,7 @@ fun QuickToolsSheet(
     onCycleNightMode: () -> Unit,
     onToggleQrScanner: () -> Unit,
     onToggleLiveText: () -> Unit,
+    onToggleLiveTranslateAutoOverlay: () -> Unit = {},
     onToggleShutterSound: () -> Unit = {},
     onToggleFloatingShutter: () -> Unit = {},
     onToggleAudioMeter: () -> Unit = {},
@@ -83,7 +91,7 @@ fun QuickToolsSheet(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(max = 450.dp)
+            .heightIn(max = 460.dp)
             .padding(horizontal = 14.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(TrueLensPalette.GlassPanel)
@@ -91,11 +99,19 @@ fun QuickToolsSheet(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 8.dp)
     ) {
-        // Row 1: Clean Enhance, Live Photo, Night Stack, Format
+        // Row 1: Core Optics & HDR
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            GlassGridTile(
+                icon = Icons.Default.AutoAwesome,
+                label = "Optical HDR",
+                valueText = if (settings.opticalHdrEnabled) "3× Fusion" else "Off",
+                active = settings.opticalHdrEnabled,
+                onClick = onToggleOpticalHdr,
+                modifier = Modifier.weight(1f)
+            )
             GlassGridTile(
                 icon = Icons.Default.AutoAwesome,
                 label = "Clean Look",
@@ -105,19 +121,11 @@ fun QuickToolsSheet(
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
-                icon = Icons.Default.MotionPhotosOn,
-                label = "Live Photo",
-                valueText = if (settings.livePhotoEnabled) "On" else "Off",
-                active = settings.livePhotoEnabled,
-                onClick = onToggleLivePhoto,
-                modifier = Modifier.weight(1f)
-            )
-            GlassGridTile(
-                icon = Icons.Default.NightsStay,
-                label = "Night",
-                valueText = settings.nightModeDuration.label,
-                active = settings.nightModeDuration != NightModeDuration.OFF,
-                onClick = onCycleNightMode,
+                icon = Icons.Default.WbSunny,
+                label = "Ultra HDR",
+                valueText = if (settings.ultraHdrEnabled) "OLED+" else "Off",
+                active = settings.ultraHdrEnabled,
+                onClick = onToggleUltraHdr,
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
@@ -132,7 +140,7 @@ fun QuickToolsSheet(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Row 2: Ratio, Timer, Grid, Level (Horizon + Flat-Lay)
+        // Row 2: Framing & Timing
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -173,7 +181,48 @@ fun QuickToolsSheet(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Row 3: QR Scan, Live Text, Hands-Free, Date Stamp
+        // Row 3: Night & Capture
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            GlassGridTile(
+                icon = Icons.Default.NightsStay,
+                label = "Night",
+                valueText = settings.nightModeDuration.label,
+                active = settings.nightModeDuration != NightModeDuration.OFF,
+                onClick = onCycleNightMode,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
+                icon = Icons.Default.MotionPhotosOn,
+                label = "Live Photo",
+                valueText = if (settings.livePhotoEnabled) "On" else "Off",
+                active = settings.livePhotoEnabled,
+                onClick = onToggleLivePhoto,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
+                icon = Icons.Default.BurstMode,
+                label = "Burst",
+                valueText = if (settings.soloBurstCount.count == 1) "1×" else "${settings.soloBurstCount.count}×",
+                active = settings.soloBurstCount.count > 1,
+                onClick = onCycleBurst,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
+                icon = Icons.Default.NightsStay,
+                label = "Auto Night",
+                valueText = if (settings.autoNightPromptEnabled) "On" else "Off",
+                active = settings.autoNightPromptEnabled,
+                onClick = onToggleAutoNightPrompt,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // Row 4: Smart Vision & Hands-Free
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -195,6 +244,14 @@ fun QuickToolsSheet(
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
+                icon = Icons.Default.Translate,
+                label = "Live Trans",
+                valueText = if (liveTranslateAutoOverlay && settings.liveTextEnabled) "Auto" else "Off",
+                active = liveTranslateAutoOverlay && settings.liveTextEnabled,
+                onClick = onToggleLiveTranslateAutoOverlay,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
                 icon = Icons.Default.PanTool,
                 label = "Hands-Free",
                 valueText = settings.handsFreeMode.label,
@@ -202,37 +259,29 @@ fun QuickToolsSheet(
                 onClick = onCycleHandsFree,
                 modifier = Modifier.weight(1f)
             )
-            GlassGridTile(
-                icon = Icons.Default.CalendarToday,
-                label = "Date Stamp",
-                valueText = settings.dateStampStyle.label,
-                active = settings.dateStampStyle != DateStampStyle.OFF,
-                onClick = onCycleDateStamp,
-                modifier = Modifier.weight(1f)
-            )
         }
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Row 4: Burst, Selfie Mirror, Auto Light, Graph / Focus Edge
+        // Row 5: Pro Assist & Metering (Histogram restored as dedicated control!)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             GlassGridTile(
-                icon = Icons.Default.BurstMode,
-                label = "Burst",
-                valueText = if (settings.soloBurstCount.count == 1) "1×" else "${settings.soloBurstCount.count}×",
-                active = settings.soloBurstCount.count > 1,
-                onClick = onCycleBurst,
+                icon = Icons.Default.CenterFocusStrong,
+                label = "Focus Edge",
+                valueText = if (settings.focusPeaking) "On" else "Off",
+                active = settings.focusPeaking,
+                onClick = onToggleFocusEdges,
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
-                icon = Icons.Default.Flip,
-                label = "Selfie",
-                valueText = if (settings.mirrorFrontSave) "Mirror" else "True",
-                active = settings.mirrorFrontSave,
-                onClick = onToggleMirrorFront,
+                icon = Icons.Default.BarChart,
+                label = "Histogram",
+                valueText = if (settings.histogram) "On" else "Off",
+                active = settings.histogram,
+                onClick = onToggleHistogram,
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
@@ -244,24 +293,40 @@ fun QuickToolsSheet(
                 modifier = Modifier.weight(1f)
             )
             GlassGridTile(
-                icon = Icons.Default.CenterFocusStrong,
-                label = "Focus Edge",
-                valueText = if (settings.focusPeaking) "On" else if (settings.histogram) "Graph" else "Off",
-                active = settings.focusPeaking || settings.histogram,
-                onClick = onToggleFocusEdges,
+                icon = Icons.Default.GraphicEq,
+                label = "dB Meter",
+                valueText = if (settings.audioMeterEnabled) "On" else "Off",
+                active = settings.audioMeterEnabled,
+                onClick = onToggleAudioMeter,
                 modifier = Modifier.weight(1f)
             )
         }
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Row 5: Shutter Sound, Floating Shutter, Audio dB Meter, Auto Night Light Badge
+        // Row 6: Camera Setup & Preferences
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             GlassGridTile(
-                icon = if (settings.shutterSoundEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                icon = Icons.Default.Flip,
+                label = "Selfie",
+                valueText = if (settings.mirrorFrontSave) "Mirror" else "True",
+                active = settings.mirrorFrontSave,
+                onClick = onToggleMirrorFront,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
+                icon = Icons.Default.CalendarToday,
+                label = "Date Stamp",
+                valueText = settings.dateStampStyle.label,
+                active = settings.dateStampStyle != DateStampStyle.OFF,
+                onClick = onCycleDateStamp,
+                modifier = Modifier.weight(1f)
+            )
+            GlassGridTile(
+                icon = if (settings.shutterSoundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                 label = "Shutter",
                 valueText = if (settings.shutterSoundEnabled) "Sound" else "Silent",
                 active = settings.shutterSoundEnabled,
@@ -274,47 +339,6 @@ fun QuickToolsSheet(
                 valueText = if (settings.floatingShutterEnabled) "On" else "Off",
                 active = settings.floatingShutterEnabled,
                 onClick = onToggleFloatingShutter,
-                modifier = Modifier.weight(1f)
-            )
-            GlassGridTile(
-                icon = Icons.Default.GraphicEq,
-                label = "dB Meter",
-                valueText = if (settings.audioMeterEnabled) "On" else "Off",
-                active = settings.audioMeterEnabled,
-                onClick = onToggleAudioMeter,
-                modifier = Modifier.weight(1f)
-            )
-            GlassGridTile(
-                icon = Icons.Default.NightsStay,
-                label = "Auto Night",
-                valueText = if (settings.autoNightPromptEnabled) "On" else "Off",
-                active = settings.autoNightPromptEnabled,
-                onClick = onToggleAutoNightPrompt,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        // Row 6: Optical HDR (3-Frame Mertens Exposure Fusion) & Ultra HDR (ISO 21496-1 OLED Gainmap)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            GlassGridTile(
-                icon = Icons.Default.AutoAwesome,
-                label = "Optical HDR",
-                valueText = if (settings.opticalHdrEnabled) "3× Fusion" else "Off",
-                active = settings.opticalHdrEnabled,
-                onClick = onToggleOpticalHdr,
-                modifier = Modifier.weight(1f)
-            )
-            GlassGridTile(
-                icon = Icons.Default.WbSunny,
-                label = "Ultra HDR",
-                valueText = if (settings.ultraHdrEnabled) "OLED+" else "Off",
-                active = settings.ultraHdrEnabled,
-                onClick = onToggleUltraHdr,
                 modifier = Modifier.weight(1f)
             )
         }

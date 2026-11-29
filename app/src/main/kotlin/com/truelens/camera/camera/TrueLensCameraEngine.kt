@@ -38,6 +38,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Rational
 import android.util.Size
+import android.view.OrientationEventListener
 import android.view.Surface
 import com.truelens.camera.gl.AspectRatioMath
 import com.truelens.camera.grading.BitmapGrader
@@ -64,7 +65,8 @@ class TrueLensCameraEngine(
     private val onTelemetry: (LiveTelemetry) -> Unit,
     private val onHistogram: (FloatArray) -> Unit,
     private val onPhotoCaptured: (CapturedPhoto) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onProcessingStatus: (String?) -> Unit = {}
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var backgroundThread: HandlerThread? = null
@@ -95,7 +97,24 @@ class TrueLensCameraEngine(
     @Volatile private var lastLiveIso: Int = 200
     @Volatile private var lastLiveExpNs: Long = 16_666_666L
     @Volatile private var lastAfState: Int = CaptureResult.CONTROL_AF_STATE_INACTIVE
+    @Volatile private var lastAeState: Int = CaptureResult.CONTROL_AE_STATE_INACTIVE
     @Volatile private var latestGyroSpeedRadSec: Float = 0f
+    @Volatile private var deviceOrientationDeg: Int = 0
+    @Volatile private var activeTapMeteringRegion: MeteringRectangle? = null
+    private var clearTapMeteringRunnable: Runnable? = null
+
+    private val orientationListener: OrientationEventListener? = try {
+        object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                deviceOrientationDeg = snapDeviceOrientationDegrees(orientation, deviceOrientationDeg)
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun currentCaptureOrientation(lens: LensInfo): Int =
+        computeCaptureOrientation(lens.sensorOrientation, deviceOrientationDeg, lens.isFront)
 
     // Thread-safe FIFO Capture Queue (mutated EXCLUSIVELY on backgroundHandler — ZERO dropped clicks!)
     private data class PendingCaptureJob(
@@ -142,11 +161,23 @@ class TrueLensCameraEngine(
     private var queuedShutterTimeout: Runnable? = null
 
     // Video & Slow-Mo Recording state
+    interface GlVideoSurfaceSink {
+        fun attachVideoSurface(surface: Surface, width: Int, height: Int): Boolean
+        fun detachVideoSurface()
+        fun setVideoPaused(paused: Boolean)
+    }
+
+    @Volatile private var glVideoSurfaceSink: GlVideoSurfaceSink? = null
     private var mediaRecorder: MediaRecorder? = null
     private var recordingSurface: Surface? = null
     private var recordingPfd: ParcelFileDescriptor? = null
     private var recordingUri: Uri? = null
     private var isRecordingVideo: Boolean = false
+    private var isUsingGlVideoRecorder: Boolean = false
+
+    fun setGlVideoSurfaceSink(sink: GlVideoSurfaceSink?) {
+        glVideoSurfaceSink = sink
+    }
 
     fun enumerateLenses(): List<LensInfo> {
         val lenses = mutableListOf<LensInfo>()
@@ -204,8 +235,7 @@ class TrueLensCameraEngine(
                 val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
                 val maxRaw = rawSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
-                val maxJpeg = jpegSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
-                    ?: Size(1920, 1080)
+                val maxJpeg = chooseOptimalBinnedJpegSize(jpegSizes)
                 val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)
                 val matchedPreview = AspectRatioMath.chooseMatchingPreviewSize(previewSizes, maxJpeg)
 
@@ -269,6 +299,13 @@ class TrueLensCameraEngine(
 
     fun stop() {
         try {
+            orientationListener?.disable()
+        } catch (_: Exception) {
+        }
+        clearTapMeteringRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        clearTapMeteringRunnable = null
+        activeTapMeteringRegion = null
+        try {
             if (isRecordingVideo) {
                 stopVideoRecording {}
             }
@@ -321,6 +358,15 @@ class TrueLensCameraEngine(
         this.currentSettings = settings
         this.currentGrade = grade
         this.zoomRatio = 1.0f
+        this.activeTapMeteringRegion = null
+        clearTapMeteringRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        clearTapMeteringRunnable = null
+        try {
+            if (orientationListener?.canDetectOrientation() == true) {
+                orientationListener.enable()
+            }
+        } catch (_: Exception) {
+        }
 
         try {
             captureSession?.close()
@@ -416,14 +462,14 @@ class TrueLensCameraEngine(
             // Keeping RAW out of the session in default CLEAN mode ensures Android HALs never
             // throttle or disable full hardware high-quality noise reduction on JPEGs!
             val rawSize = lens.maxRawSize
-            val includeRawOutput = lens.supportsRawSensor &&
-                rawSize != null &&
+            val activeRawSize = if (lens.supportsRawSensor &&
                 currentSettings.captureFormat != CaptureFormat.CLEAN_JPG
-            sessionHasRawOutput = includeRawOutput
-            if (includeRawOutput && rawSize != null) {
+            ) rawSize else null
+            sessionHasRawOutput = activeRawSize != null
+            if (activeRawSize != null) {
                 rawReader = ImageReader.newInstance(
-                    rawSize.width,
-                    rawSize.height,
+                    activeRawSize.width,
+                    activeRawSize.height,
                     ImageFormat.RAW_SENSOR,
                     4
                 ).apply {
@@ -513,7 +559,7 @@ class TrueLensCameraEngine(
         val surface = previewSurface ?: return
 
         try {
-            // Map portrait screen (normX, normY) into exact rotated sensor activeArraySize coordinates
+            // 1. Map portrait screen (normX, normY) into exact rotated sensor coordinates
             val nx = normX.coerceIn(0f, 1f)
             val ny = normY.coerceIn(0f, 1f)
             val adjX = if (lens.isFront) 1f - nx else nx
@@ -524,21 +570,31 @@ class TrueLensCameraEngine(
                 else -> adjX to ny
             }
 
+            // 2. Project tap accurately inside the ACTIVE ZOOMED sensor crop rect!
             val activeRect = lens.activeArraySize
-            val cx = (sensorNormX.coerceIn(0f, 1f) * activeRect.width()).toInt()
-            val cy = (sensorNormY.coerceIn(0f, 1f) * activeRect.height()).toInt()
-            val halfW = (activeRect.width() * 0.08f).toInt()
-            val halfH = (activeRect.height() * 0.08f).toInt()
-            val left = (cx - halfW).coerceIn(0, (activeRect.width() - 2).coerceAtLeast(0))
-            val top = (cy - halfH).coerceIn(0, (activeRect.height() - 2).coerceAtLeast(0))
-            val w = (halfW * 2).coerceAtMost(activeRect.width() - left).coerceAtLeast(1)
-            val h = (halfH * 2).coerceAtMost(activeRect.height() - top).coerceAtLeast(1)
-            val region = MeteringRectangle(left, top, w, h, MeteringRectangle.METERING_WEIGHT_MAX)
+            val bounds = computeZoomedMeteringBounds(
+                activeW = activeRect.width(),
+                activeH = activeRect.height(),
+                zoomRatio = zoomRatio,
+                sensorNormX = sensorNormX,
+                sensorNormY = sensorNormY
+            )
+            val region = MeteringRectangle(
+                bounds.left,
+                bounds.top,
+                bounds.width,
+                bounds.height,
+                MeteringRectangle.METERING_WEIGHT_MAX
+            )
+            // Persist region on the repeating preview so tapped exposure & focus actually hold!
+            activeTapMeteringRegion = region
+            updateRepeatingPreview()
 
+            // 3. Fire immediate single-shot AF convergence trigger on the tapped region
             val template = if (isRecordingVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             val builder = device.createCaptureRequest(template)
             builder.addTarget(surface)
-            if (isRecordingVideo) {
+            if (isRecordingVideo && !isUsingGlVideoRecorder) {
                 recordingSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
             }
             applyRequestParameters(builder, currentSettings)
@@ -549,6 +605,18 @@ class TrueLensCameraEngine(
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
             }
             session.capture(builder.build(), null, backgroundHandler)
+
+            // 4. Gently relax back to continuous center AF/AE after 4.5s (unless AE/AF Lock is ON!)
+            val h = backgroundHandler
+            clearTapMeteringRunnable?.let { h?.removeCallbacks(it) }
+            val relax = Runnable {
+                if (!currentSettings.aeAfLocked && activeTapMeteringRegion === region) {
+                    activeTapMeteringRegion = null
+                    updateRepeatingPreview()
+                }
+            }
+            clearTapMeteringRunnable = relax
+            h?.postDelayed(relax, 4500L)
         } catch (e: Exception) {
             Log.w(TAG, "Tap to focus failed", e)
         }
@@ -598,9 +666,9 @@ class TrueLensCameraEngine(
                         chosenFpsRange = fpsRanges?.firstOrNull { it.upper == 30 }
                     }
                 } else if (captureFps > 30) {
-                    val supports60 = fpsRanges?.any { it.upper >= 60 } == true
-                    if (!supports60) captureFps = 30
-                    else chosenFpsRange = fpsRanges?.firstOrNull { it.upper >= 60 }
+                    val fps60 = fpsRanges?.firstOrNull { it.upper >= 60 }
+                    if (fps60 == null) captureFps = 30
+                    else chosenFpsRange = fps60
                 }
             }
 
@@ -660,7 +728,13 @@ class TrueLensCameraEngine(
             recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             recorder.setOutputFile(pfd.fileDescriptor)
-            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            val preferHevc = !isSlowMo && (videoWidth >= 3840 || captureFps >= 60) && supportsHardwareHevc()
+            val selectedEncoder = if (preferHevc) {
+                MediaRecorder.VideoEncoder.HEVC
+            } else {
+                MediaRecorder.VideoEncoder.H264
+            }
+            recorder.setVideoEncoder(selectedEncoder)
             if (recordAudio) {
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 if (audioMode == VideoAudioMode.STEREO) {
@@ -673,14 +747,81 @@ class TrueLensCameraEngine(
                     recorder.setAudioSamplingRate(48_000)
                 }
             }
-            val bitrate = if (isSlowMo) 24_000_000 else settings.videoQuality.bitRate
+            val rawBitrate = if (isSlowMo) 24_000_000 else settings.videoQuality.bitRate
+            // HEVC delivers ~40% higher detail per Mbps than H.264, so 0.80x bitrate looks sharper AND saves space!
+            val bitrate = if (preferHevc) (rawBitrate * 0.80f).toInt() else rawBitrate
             recorder.setVideoEncodingBitRate(bitrate)
+
+            // Try Zero-Blink GPU-Graded + Super Steady EGL Video Recording first (WYSIWYG presets/LUTs/bokeh/gyro!)
+            val glSink = if (!isSlowMo) glVideoSurfaceSink else null
+            val mimeType = if (preferHevc) "video/hevc" else "video/avc"
+            val isLandscapeHold = deviceOrientationDeg == 90 || deviceOrientationDeg == 270
+            val glEncW = if (isLandscapeHold) maxOf(videoWidth, videoHeight) else minOf(videoWidth, videoHeight)
+            val glEncH = if (isLandscapeHold) minOf(videoWidth, videoHeight) else maxOf(videoWidth, videoHeight)
+            val canUseGlVideo = glSink != null &&
+                captureSession != null &&
+                isVideoEncoderSizeSupported(mimeType, glEncW, glEncH)
+
+            if (canUseGlVideo) {
+                try {
+                    recorder.setVideoSize(glEncW, glEncH)
+                    recorder.setVideoFrameRate(captureFps)
+                    // GPU renderer already outputs upright pixels matching screen orientation!
+                    recorder.setOrientationHint(0)
+                    recorder.prepare()
+                    val recSurface = recorder.surface
+                    if (glSink.attachVideoSurface(recSurface, glEncW, glEncH)) {
+                        mediaRecorder = recorder
+                        recordingSurface = recSurface
+                        recordingPfd = pfd
+                        recordingUri = uri
+                        isUsingGlVideoRecorder = true
+                        isRecordingVideo = true
+                        recorder.start()
+                        // Apply cinema FPS / 180° shutter / hardware OIS+EIS smoothly WITHOUT tearing down the session!
+                        applyVideoParamsOnActiveSession(device, preview, lens, settings, chosenFpsRange, captureFps)
+                        val resLabel = if (maxOf(glEncW, glEncH) >= 3800) "4K" else "${minOf(glEncW, glEncH)}p"
+                        val angleTag = if (settings.cinema180Shutter) " • 180°" else ""
+                        val fxTag = if (settings.stabilizerMode == StabilizerMode.SUPER_STEADY || !currentGrade.isNeutral) " • LIVE FX" else ""
+                        onStarted("$resLabel ${captureFps}fps$angleTag$fxTag")
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "GPU-graded video unavailable, falling back to direct Camera2 recording: ${e.message}")
+                    glSink.detachVideoSurface()
+                    try {
+                        recorder.reset()
+                    } catch (_: Exception) {
+                    }
+                    // Re-configure recorder for direct Camera2 fallback path below
+                    if (recordAudio) {
+                        val src = when (audioMode) {
+                            VideoAudioMode.WIND_CUT -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+                            else -> MediaRecorder.AudioSource.CAMCORDER
+                        }
+                        try { recorder.setAudioSource(src) } catch (_: Exception) { recorder.setAudioSource(MediaRecorder.AudioSource.MIC) }
+                    }
+                    recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    recorder.setOutputFile(pfd.fileDescriptor)
+                    recorder.setVideoEncoder(selectedEncoder)
+                    if (recordAudio) {
+                        recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                        recorder.setAudioChannels(if (audioMode == VideoAudioMode.STEREO) 2 else 1)
+                        recorder.setAudioEncodingBitRate(if (audioMode == VideoAudioMode.STEREO) 192_000 else 128_000)
+                        recorder.setAudioSamplingRate(48_000)
+                    }
+                    recorder.setVideoEncodingBitRate(bitrate)
+                }
+            }
+
+            isUsingGlVideoRecorder = false
             recorder.setVideoSize(videoWidth, videoHeight)
             recorder.setVideoFrameRate(if (isSlowMo) 30 else captureFps)
             if (isSlowMo) {
                 recorder.setCaptureRate(captureFps.toDouble())
             }
-            recorder.setOrientationHint(lens.sensorOrientation)
+            recorder.setOrientationHint(currentCaptureOrientation(lens))
             recorder.prepare()
 
             val recSurface = recorder.surface
@@ -770,6 +911,7 @@ class TrueLensCameraEngine(
     fun pauseVideoRecording(): Boolean {
         if (!isRecordingVideo) return false
         return try {
+            if (isUsingGlVideoRecorder) glVideoSurfaceSink?.setVideoPaused(true)
             mediaRecorder?.pause()
             true
         } catch (e: Exception) {
@@ -782,6 +924,7 @@ class TrueLensCameraEngine(
         if (!isRecordingVideo) return false
         return try {
             mediaRecorder?.resume()
+            if (isUsingGlVideoRecorder) glVideoSurfaceSink?.setVideoPaused(false)
             true
         } catch (e: Exception) {
             Log.w(TAG, "Resume video failed", e)
@@ -830,7 +973,7 @@ class TrueLensCameraEngine(
                 builder.setTag("JPEG_${job.id}")
                 applyRequestParameters(builder, settings)
                 builder.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                builder.set(CaptureRequest.JPEG_ORIENTATION, lens.sensorOrientation)
+                builder.set(CaptureRequest.JPEG_ORIENTATION, currentCaptureOrientation(lens))
                 session.capture(builder.build(), createJobCaptureCallback(job), handler)
             } catch (e: Exception) {
                 Log.w(TAG, "Mid-video snapshot failed", e)
@@ -841,11 +984,17 @@ class TrueLensCameraEngine(
 
     fun stopVideoRecording(onSaved: (Uri?) -> Unit) {
         val savedUri = recordingUri
+        val wasGlVideo = isUsingGlVideoRecorder
         var stopSucceeded = false
         if (isRecordingVideo) {
-            try {
-                captureSession?.stopRepeating()
-            } catch (_: Exception) {
+            if (wasGlVideo) {
+                // Detach GPU EGL surface BEFORE MediaRecorder.stop() so final frames flush cleanly!
+                glVideoSurfaceSink?.detachVideoSurface()
+            } else {
+                try {
+                    captureSession?.stopRepeating()
+                } catch (_: Exception) {
+                }
             }
             try {
                 mediaRecorder?.stop()
@@ -872,12 +1021,21 @@ class TrueLensCameraEngine(
             }
             null
         }
-        createCaptureSession()
+        if (wasGlVideo) {
+            // Keep existing session alive with ZERO black blink!
+            updateRepeatingPreview()
+        } else {
+            createCaptureSession()
+        }
         onSaved(finalUri)
     }
 
     private fun cleanupRecorder() {
         isRecordingVideo = false
+        if (isUsingGlVideoRecorder) {
+            glVideoSurfaceSink?.detachVideoSurface()
+            isUsingGlVideoRecorder = false
+        }
         recordingSurface = null
         try {
             mediaRecorder?.reset()
@@ -924,7 +1082,7 @@ class TrueLensCameraEngine(
                 builder.setTag("MEM_${memJob.id}")
                 applyRequestParameters(builder, settings)
                 builder.set(CaptureRequest.JPEG_QUALITY, 92.toByte())
-                builder.set(CaptureRequest.JPEG_ORIENTATION, lens.sensorOrientation)
+                builder.set(CaptureRequest.JPEG_ORIENTATION, currentCaptureOrientation(lens))
                 session.capture(
                     builder.build(),
                     object : CameraCaptureSession.CaptureCallback() {
@@ -976,7 +1134,8 @@ class TrueLensCameraEngine(
         grade: LightroomGrade,
         settings: ManualSettings,
         lut: CubeLut?,
-        afWaitElapsedMs: Long = 0L
+        afWaitElapsedMs: Long = 0L,
+        precaptureDone: Boolean = false
     ) {
         val handler = backgroundHandler ?: return
         val device = cameraDevice
@@ -1008,7 +1167,7 @@ class TrueLensCameraEngine(
             lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
         if (isAutoAf && afMidSweep && afWaitElapsedMs < 180L && activeCaptureJobs.isEmpty()) {
             handler.postDelayed({
-                submitPhotoCaptureOnHandler(grade, settings, lut, afWaitElapsedMs + 30L)
+                submitPhotoCaptureOnHandler(grade, settings, lut, afWaitElapsedMs + 30L, precaptureDone)
             }, 30L)
             return
         }
@@ -1023,6 +1182,25 @@ class TrueLensCameraEngine(
             return
         }
 
+        val isManualExposure = lens.supportsManualSensor &&
+            (settings.exposureMode == ExposureMode.MANUAL_M ||
+                (settings.exposureMode == ExposureMode.SHUTTER_TV && settings.shutterSpeedNs != null))
+
+        // Camera2 Flash AE Precapture Sequence (0ms overhead when Flash is OFF or TORCH!):
+        // Fires hardware pre-flash metering before still capture so Flash AUTO triggers reliably in dark rooms
+        // and Flash ON meters exact subject distance without blowing out faces white!
+        val flashWillFire = !lens.isFront && !isManualExposure && (
+            settings.flashMode == FlashMode.ON ||
+                (settings.flashMode == FlashMode.AUTO &&
+                    (lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || lastLiveIso >= 640))
+            )
+        if (flashWillFire && !precaptureDone) {
+            runFlashPrecaptureOnHandler(device, session, settings) {
+                submitPhotoCaptureOnHandler(grade, settings, lut, afWaitElapsedMs, precaptureDone = true)
+            }
+            return
+        }
+
         val reader = jpegReader
         val wantRaw = lens.supportsRawSensor && rawReader != null &&
             (settings.captureFormat == CaptureFormat.RAW_PLUS_JPG ||
@@ -1033,24 +1211,22 @@ class TrueLensCameraEngine(
             return
         }
 
-        val isManualExposure = lens.supportsManualSensor &&
-            (settings.exposureMode == ExposureMode.MANUAL_M ||
-                (settings.exposureMode == ExposureMode.SHUTTER_TV && settings.shutterSpeedNs != null))
         val isSlowManualShutter = settings.shutterSpeedNs != null && settings.shutterSpeedNs >= 100_000_000L
 
-        // Tier 2: Mertens 3-Frame Optical Exposure Fusion HDR (-1.3 EV, 0 EV, +1.0 EV)
+        // Tier 2: Next-Gen Optical HDR v2 (-1.75 EV, 0 EV, +1.50 EV manual sensor bracket or AE EV fallback)
+        val canBracketExposure = lens.supportsManualSensor ||
+            (lens.aeCompensationRange.lower <= -2 && lens.aeCompensationRange.upper >= 2)
         val useOpticalHdr = wantJpeg &&
             settings.opticalHdrEnabled &&
             !isManualExposure &&
-            settings.flashMode != FlashMode.ON &&
-            lens.aeCompensationRange.lower <= -2 &&
-            lens.aeCompensationRange.upper >= 2
+            !flashWillFire &&
+            canBracketExposure
 
         // Tier 2/3: Clean Look 4-frame Sub-Pixel HDR+ Burst when not in Optical HDR bracket
         val useCleanBurst = wantJpeg &&
             !useOpticalHdr &&
             settings.enhanceMode == EnhanceMode.CLEAN &&
-            settings.flashMode != FlashMode.ON &&
+            !flashWillFire &&
             !isSlowManualShutter
 
         val jpegCount = when {
@@ -1091,9 +1267,58 @@ class TrueLensCameraEngine(
             if (job.expectedJpegCount > 0 && jpegSurface != null) {
                 val baseEv = job.settings.evCompensationSteps
                 val evStepSize = job.lens.aeCompensationStep.toFloat().coerceAtLeast(0.1f)
-                val hdrOffsets = if (job.isOpticalHdr) {
-                    val underSteps = (-1.35f / evStepSize).toInt().coerceAtMost(-2)
-                    val overSteps = (1.0f / evStepSize).toInt().coerceAtLeast(2)
+
+                // Next-Gen Optical HDR v2: Deterministic Manual Sensor Exposure Bracketing (CONTROL_AE_MODE_OFF)!
+                // Eliminates Camera2 3A AE convergence lag inside captureBurst so EVERY bracket captures a true
+                // physical -1.75 EV / 0 EV / +1.50 EV dynamic range spread in ~100ms!
+                val useManualHdrBracket = job.isOpticalHdr &&
+                    job.lens.supportsManualSensor &&
+                    lastLiveExpNs > 0L &&
+                    lastLiveIso > 0
+
+                val manualBracketPairs: Array<Pair<Long, Int>>? = if (useManualHdrBracket) {
+                    val baseExp = lastLiveExpNs.coerceIn(
+                        job.lens.exposureTimeRangeNs.lower,
+                        job.lens.exposureTimeRangeNs.upper
+                    )
+                    val baseIso = lastLiveIso.coerceIn(job.lens.isoRange.lower, job.lens.isoRange.upper)
+
+                    // Frame 0: Exact -1.75 EV (0.30x light -> saves bright skies, clouds & sunlit skin!)
+                    val underExpTarget = (baseExp * 0.30).toLong()
+                    val underExp = underExpTarget.coerceIn(
+                        job.lens.exposureTimeRangeNs.lower,
+                        job.lens.exposureTimeRangeNs.upper
+                    )
+                    val remainingUnderFactor = (underExpTarget.toDouble() / underExp.coerceAtLeast(1L).toDouble())
+                        .coerceIn(0.25, 1.0)
+                    val underIso = (baseIso * remainingUnderFactor).toInt()
+                        .coerceIn(job.lens.isoRange.lower, job.lens.isoRange.upper)
+
+                    // Frame 1: Exact 0 EV Anchor Reference
+                    // Frame 2: Exact +1.50 EV (2.83x light -> lifts deep shadows cleanly; shutter capped at
+                    // handheld-safe 1/25s = 40ms to prevent hand-shake blur, remaining boost via ISO!)
+                    val handheldMaxExp = maxOf(baseExp, 40_000_000L)
+                        .coerceAtMost(job.lens.exposureTimeRangeNs.upper)
+                    val overExpTarget = (baseExp * 2.83).toLong()
+                    val overExp = overExpTarget.coerceIn(
+                        job.lens.exposureTimeRangeNs.lower,
+                        handheldMaxExp
+                    )
+                    val remainingOverFactor = (overExpTarget.toDouble() / overExp.coerceAtLeast(1L).toDouble())
+                        .coerceIn(1.0, 3.0)
+                    val overIso = (baseIso * remainingOverFactor).toInt()
+                        .coerceIn(job.lens.isoRange.lower, job.lens.isoRange.upper)
+
+                    arrayOf(
+                        underExp to underIso,
+                        baseExp to baseIso,
+                        overExp to overIso
+                    )
+                } else null
+
+                val hdrOffsets = if (job.isOpticalHdr && manualBracketPairs == null) {
+                    val underSteps = (-1.75f / evStepSize).toInt().coerceAtMost(-2)
+                    val overSteps = (1.50f / evStepSize).toInt().coerceAtLeast(2)
                     intArrayOf(underSteps, 0, overSteps)
                 } else null
 
@@ -1110,6 +1335,13 @@ class TrueLensCameraEngine(
                         addTarget(jpegSurface)
                         setTag("JPEG_${job.id}")
                         applyRequestParameters(this, frameSettings, isStillCapture = true)
+                        if (manualBracketPairs != null && i < manualBracketPairs.size) {
+                            val (expNs, isoVal) = manualBracketPairs[i]
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                            set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                            set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                            set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(expNs, 16_666_666L))
+                        }
                         // For multi-frame burst: FAST NR runs at ~30fps burst speed (~130ms total!) AND
                         // preserves real fine texture so our sub-pixel temporal Wiener merge beats single-frame HQ NR!
                         if (job.isCleanBurst || job.isOpticalHdr) {
@@ -1121,7 +1353,7 @@ class TrueLensCameraEngine(
                             }
                         }
                         set(CaptureRequest.JPEG_QUALITY, if (job.isCleanBurst || job.isOpticalHdr) 96.toByte() else 98.toByte())
-                        set(CaptureRequest.JPEG_ORIENTATION, job.lens.sensorOrientation)
+                        set(CaptureRequest.JPEG_ORIENTATION, currentCaptureOrientation(job.lens))
                     }
                     requests.add(jb.build())
                 }
@@ -1316,7 +1548,7 @@ class TrueLensCameraEngine(
             val template = if (isRecordingVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             val builder = device.createCaptureRequest(template)
             builder.addTarget(surface)
-            if (isRecordingVideo) {
+            if (isRecordingVideo && !isUsingGlVideoRecorder) {
                 recordingSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
             }
             applyRequestParameters(builder, currentSettings)
@@ -1329,8 +1561,9 @@ class TrueLensCameraEngine(
                         request: CaptureRequest,
                         result: TotalCaptureResult
                     ) {
-                        // Update AF state on EVERY preview frame so our Smart PDAF Ready-Gate has zero lag!
+                        // Update AF & AE state on EVERY preview frame for Smart PDAF Gate & Flash Precapture!
                         result.get(CaptureResult.CONTROL_AF_STATE)?.let { lastAfState = it }
+                        result.get(CaptureResult.CONTROL_AE_STATE)?.let { lastAeState = it }
                         val now = System.currentTimeMillis()
                         if (now - lastTelemetryTime >= 150L) {
                             lastTelemetryTime = now
@@ -1549,6 +1782,15 @@ class TrueLensCameraEngine(
             }
         }
 
+        // --- TAP-TO-FOCUS / TAP-TO-METER PERSISTENCE ---
+        val tapRegion = activeTapMeteringRegion
+        if (tapRegion != null) {
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapRegion))
+            if (targetFocus == null) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapRegion))
+            }
+        }
+
         // --- ZOOM ---
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
@@ -1614,26 +1856,43 @@ class TrueLensCameraEngine(
                 val jpegDisplayName = "TrueLens_$stamp.jpg"
                 if (jpegFramesCopy.isNotEmpty()) {
                     val hasDateStamp = settings.dateStampStyle != com.truelens.camera.grading.DateStampStyle.OFF
+                    val hasAspectCrop = settings.aspectRatioMask != AspectRatioMask.FULL
                     val useClean = settings.enhanceMode == EnhanceMode.CLEAN
                     val mirrorFront = lens.isFront && settings.mirrorFrontSave
                     val needTransform = isOpticalHdrJob || jpegFramesCopy.size > 1 || !grade.isNeutral ||
-                        lut != null || useClean || mirrorFront || hasDateStamp
+                        lut != null || useClean || mirrorFront || hasDateStamp || hasAspectCrop
+
+                    val statusLabel = when {
+                        isOpticalHdrJob -> "Fusing Optical HDR…"
+                        useClean && jpegFramesCopy.size > 1 -> "Cleaning ${jpegFramesCopy.size}× Burst…"
+                        else -> null
+                    }
+                    if (statusLabel != null) onProcessingStatus(statusLabel)
 
                     var wasReencoded = false
+                    var hdrGainMap: FloatArray? = null
+                    var hdrGainW = 0
+                    var hdrGainH = 0
                     val finalBytes = if (needTransform) {
                         try {
                             val baseBitmap: Bitmap? = when {
                                 isOpticalHdrJob && jpegFramesCopy.size >= 2 -> {
-                                    // Tier 2: Mertens 3-Frame Optical Exposure Fusion + AgX Highlight Roll-Off!
-                                    val fused = OpticalHdrEngine.fuseLazyBracket(
+                                    // Next-Gen Optical HDR v2: Local Tile Alignment + Guided-Filter Weights + 5-Level Pyramid + Real Dual-Exposure Gain Map!
+                                    val hdrRes = OpticalHdrEngine.fuseLazyBracketWithHeadroom(
                                         frameCount = jpegFramesCopy.size,
                                         refIndex = jpegFramesCopy.size / 2,
+                                        iso = iso,
                                         decodeFullFrame = { idx ->
                                             decodeJpegWithExifOrientation(jpegFramesCopy[idx], mirrorHorizontal = mirrorFront)
                                         }
                                     )
+                                    hdrGainMap = hdrRes?.measuredGainMap
+                                    hdrGainW = hdrRes?.gainMapWidth ?: 0
+                                    hdrGainH = hdrRes?.gainMapHeight ?: 0
+                                    val fused = hdrRes?.bitmap
                                     if (fused != null && useClean) {
-                                        ComputationalDenoiser.denoiseSingle(
+                                        // Cooperative post-HDR polish (no double AgX roll-off or redundant coarse shadow smoothing!)
+                                        ComputationalDenoiser.polishPostHdr(
                                             fused,
                                             iso = iso,
                                             mergedFrameCount = jpegFramesCopy.size
@@ -1669,11 +1928,20 @@ class TrueLensCameraEngine(
                             }
 
                             if (baseBitmap != null) {
-                                val graded = if (!grade.isNeutral || lut != null) {
-                                    BitmapGrader.applyGrade(baseBitmap, grade, lut).also {
-                                        if (it !== baseBitmap) baseBitmap.recycle()
+                                val cropped = if (hasAspectCrop) {
+                                    MediaStorePhotoSaver.cropToAspectRatioIfNeeded(baseBitmap, settings.aspectRatioMask).also {
+                                        if (it !== baseBitmap) {
+                                            baseBitmap.recycle()
+                                            // Dimensions changed from uncropped bracket; let UltraHdrEncoder compute exact-aspect gainmap
+                                            hdrGainMap = null
+                                        }
                                     }
                                 } else baseBitmap
+                                val graded = if (!grade.isNeutral || lut != null) {
+                                    BitmapGrader.applyGrade(cropped, grade, lut).also {
+                                        if (it !== cropped) cropped.recycle()
+                                    }
+                                } else cropped
                                 val stamped = if (hasDateStamp) {
                                     com.truelens.camera.grading.PhotoFrameRenderer.applyDateStamp(
                                         graded, settings.dateStampStyle, timestamp
@@ -1681,12 +1949,15 @@ class TrueLensCameraEngine(
                                 } else {
                                     graded
                                 }
-                                // Tier 4: Android 14+ ISO 21496-1 Ultra HDR Gainmap (backwards-compatible JPEG!)
+                                // Tier 4: Android 14+ ISO 21496-1 Ultra HDR Gainmap (uses real -1.75 EV photons in Optical HDR!)
                                 val encoded = UltraHdrEncoder.compressJpegWithOptionalGainmap(
                                     bitmap = stamped,
                                     quality = 96,
                                     enableUltraHdr = settings.ultraHdrEnabled,
-                                    maxHdrBoost = if (isOpticalHdrJob) 3.0f else 2.2f
+                                    maxHdrBoost = if (isOpticalHdrJob) 3.2f else 2.2f,
+                                    measuredGainMap = hdrGainMap,
+                                    measuredGainWidth = hdrGainW,
+                                    measuredGainHeight = hdrGainH
                                 )
                                 stamped.recycle()
                                 wasReencoded = true
@@ -1697,6 +1968,8 @@ class TrueLensCameraEngine(
                         } catch (oom: OutOfMemoryError) {
                             Log.w(TAG, "Low memory during optical processing — saving primary JPEG cleanly", oom)
                             jpegFramesCopy[0]
+                        } finally {
+                            if (statusLabel != null) onProcessingStatus(null)
                         }
                     } else {
                         jpegFramesCopy[0]
@@ -1845,37 +2118,178 @@ class TrueLensCameraEngine(
         timestampMs: Long = System.currentTimeMillis(),
         manualWb: Boolean = false,
         softwareTag: String = "TrueLens Optical"
-    ): Uri? {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val cr = context.contentResolver
-        val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return null
-        cr.openOutputStream(uri)?.use { stream ->
-            stream.write(bytes)
-            stream.flush()
-        }
-        // Tier 1: Preserve full real hardware EXIF metadata on every processed JPEG before releasing IS_PENDING!
-        if (writeExif) {
-            ExifMetadataWriter.writeToMediaStoreUri(
-                context = context,
-                uri = uri,
+    ): Uri? = MediaStorePhotoSaver.saveJpegBytes(
+        context = context,
+        bytes = bytes,
+        displayName = displayName,
+        timestampMs = timestampMs,
+        exif = if (writeExif) {
+            MediaStorePhotoSaver.ExifTelemetry(
                 iso = iso,
                 exposureTimeNs = exposureTimeNs,
                 aperture = aperture,
                 focalLengthMm = focalLengthMm,
-                timestampMs = timestampMs,
                 manualWhiteBalance = manualWb,
                 softwareTag = softwareTag
             )
+        } else null
+    )
+
+    /**
+     * Runs hardware Camera2 AE Precapture metering (pre-flash) with a hard 700ms ceiling so
+     * Flash ON/AUTO always fires accurately metered without ever hanging or dropping a capture!
+     */
+    private fun runFlashPrecaptureOnHandler(
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        settings: ManualSettings,
+        onReady: () -> Unit
+    ) {
+        val handler = backgroundHandler ?: return onReady()
+        val surface = previewSurface ?: return onReady()
+        var completed = false
+        val finishOnce = {
+            if (!completed) {
+                completed = true
+                onReady()
+            }
         }
-        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-        cr.update(uri, done, null, null)
-        return uri
+        val timeoutRunnable = Runnable { finishOnce() }
+        handler.postDelayed(timeoutRunnable, 700L)
+
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            builder.addTarget(surface)
+            applyRequestParameters(builder, settings)
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START
+            )
+            var sawPrecapture = false
+            session.capture(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureProgressed(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        partial: CaptureResult
+                    ) {
+                        checkAe(partial.get(CaptureResult.CONTROL_AE_STATE))
+                    }
+
+                    override fun onCaptureCompleted(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        checkAe(result.get(CaptureResult.CONTROL_AE_STATE))
+                    }
+
+                    private fun checkAe(aeState: Int?) {
+                        if (completed) return
+                        if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                            sawPrecapture = true
+                            return
+                        }
+                        if (sawPrecapture ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                        ) {
+                            handler.removeCallbacks(timeoutRunnable)
+                            finishOnce()
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        failure: android.hardware.camera2.CaptureFailure
+                    ) {
+                        handler.removeCallbacks(timeoutRunnable)
+                        finishOnce()
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Flash precapture skipped: ${e.message}")
+            handler.removeCallbacks(timeoutRunnable)
+            finishOnce()
+        }
+    }
+
+    /** Updates active Camera2 repeating request with video FPS, 180° shutter, and OIS/EIS without session blink. */
+    private fun applyVideoParamsOnActiveSession(
+        device: CameraDevice,
+        preview: Surface,
+        lens: LensInfo,
+        settings: ManualSettings,
+        chosenFpsRange: Range<Int>?,
+        captureFps: Int
+    ) {
+        val session = captureSession ?: return
+        try {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            req.addTarget(preview)
+            applyRequestParameters(req, settings)
+            if (chosenFpsRange != null) {
+                req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenFpsRange)
+            }
+            if (settings.cinema180Shutter && lens.supportsManualSensor) {
+                val cinemaShutterNs = (1_000_000_000L / (2L * captureFps.coerceAtLeast(24)))
+                    .coerceIn(lens.exposureTimeRangeNs.lower, lens.exposureTimeRangeNs.upper)
+                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, cinemaShutterNs)
+                req.set(
+                    CaptureRequest.SENSOR_SENSITIVITY,
+                    (settings.iso ?: 250).coerceIn(lens.isoRange.lower, lens.isoRange.upper)
+                )
+            }
+            if (settings.stabilizerMode != StabilizerMode.OFF) {
+                req.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
+                req.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                    } else {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    }
+                )
+            }
+            session.setRepeatingRequest(req.build(), null, backgroundHandler)
+        } catch (e: Exception) {
+            Log.w(TAG, "Non-fatal active video request update warning: ${e.message}")
+        }
+    }
+
+    /** Checks whether a hardware video encoder supports encoding [width] x [height] for [mimeType]. */
+    private fun isVideoEncoderSizeSupported(mimeType: String, width: Int, height: Int): Boolean = try {
+        val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+        list.codecInfos.any { info ->
+            if (!info.isEncoder) return@any false
+            val supportedType = info.supportedTypes.firstOrNull { it.equals(mimeType, ignoreCase = true) }
+                ?: return@any false
+            val caps = info.getCapabilitiesForType(supportedType)?.videoCapabilities ?: return@any false
+            caps.isSizeSupported(width, height)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Detects whether this device has a real hardware HEVC (H.265) video encoder. */
+    private fun supportsHardwareHevc(): Boolean = try {
+        val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+        list.codecInfos.any { info ->
+            info.isEncoder &&
+                !info.isSoftwareOnly &&
+                info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }
+        }
+    } catch (_: Exception) {
+        false
     }
 
     private fun computeHistogram(image: Image): FloatArray {
@@ -1920,5 +2334,96 @@ class TrueLensCameraEngine(
     companion object {
         private const val TAG = "TrueLensCameraEngine"
         private const val CLEAN_BURST_FRAMES = 4
+
+        internal data class MeteringBounds(val left: Int, val top: Int, val width: Int, val height: Int)
+
+        /**
+         * Selects the optimal native pixel-binned JPEG resolution (<= 16.5 MP, preferring 4:3 full-sensor)
+         * so 48MP/50MP/108MP/200MP flagship phones stay in high-SNR 4-in-1 pixel-binning mode
+         * (12MP–16MP) and NEVER trigger OutOfMemoryError during multi-frame Optical HDR / Clean bursts!
+         */
+        internal fun chooseOptimalBinnedJpegSize(sizes: Array<Size>?): Size {
+            if (sizes.isNullOrEmpty()) return Size(1920, 1080)
+            val (w, h) = chooseOptimalBinnedDims(sizes.map { it.width to it.height })
+            return Size(w, h)
+        }
+
+        internal fun chooseOptimalBinnedDims(dims: List<Pair<Int, Int>>): Pair<Int, Int> {
+            if (dims.isEmpty()) return 1920 to 1080
+            val maxSafePixels = 16_500_000L
+            val binnedCandidates = dims.filter { (w, h) -> w.toLong() * h.toLong() <= maxSafePixels }
+            if (binnedCandidates.isNotEmpty()) {
+                val hiRes43 = binnedCandidates.filter { (w, h) ->
+                    val px = w.toLong() * h.toLong()
+                    val ratio = maxOf(w, h).toFloat() / minOf(w, h).coerceAtLeast(1).toFloat()
+                    px >= 7_500_000L && kotlin.math.abs(ratio - (4f / 3f)) <= 0.12f
+                }
+                return hiRes43.maxByOrNull { (w, h) -> w.toLong() * h.toLong() }
+                    ?: binnedCandidates.maxByOrNull { (w, h) -> w.toLong() * h.toLong() }!!
+            }
+            return dims.minByOrNull { (w, h) -> w.toLong() * h.toLong() } ?: (1920 to 1080)
+        }
+
+        /**
+         * Hysteresis-stabilized device orientation snapping (0, 90, 180, 270°).
+         * Requires rotating at least 60° past the current snapped orientation before switching,
+         * preventing rapid portrait/landscape jitter near 45°.
+         */
+        internal fun snapDeviceOrientationDegrees(rawDeg: Int, currentSnapped: Int): Int {
+            if (rawDeg == OrientationEventListener.ORIENTATION_UNKNOWN || rawDeg < 0) return currentSnapped
+            val norm = ((rawDeg % 360) + 360) % 360
+            val diff = kotlin.math.abs(norm - currentSnapped)
+            val dist = minOf(diff, 360 - diff)
+            if (dist < 60) return currentSnapped
+            return (((norm + 45) / 90) * 90) % 360
+        }
+
+        /**
+         * Official Camera2 JPEG_ORIENTATION / MediaRecorder orientation hint calculation
+         * so BOTH portrait and landscape photos & videos save upright on rear and front lenses.
+         */
+        internal fun computeCaptureOrientation(
+            sensorOrientation: Int,
+            deviceRotationDeg: Int,
+            isFront: Boolean
+        ): Int {
+            val dev = ((deviceRotationDeg % 360) + 360) % 360
+            return if (isFront) {
+                (sensorOrientation - dev + 360) % 360
+            } else {
+                (sensorOrientation + dev) % 360
+            }
+        }
+
+        /**
+         * Projects normalized sensor tap coordinates (0..1) into the active ZOOMED sensor crop rect,
+         * so tap-to-focus & tap-to-meter stay dead-center accurate at 1×, 2×, 3×, and 8× zoom!
+         */
+        internal fun computeZoomedMeteringBounds(
+            activeW: Int,
+            activeH: Int,
+            zoomRatio: Float,
+            sensorNormX: Float,
+            sensorNormY: Float
+        ): MeteringBounds {
+            val z = zoomRatio.coerceAtLeast(1.0f)
+            val cropW = (activeW / z).toInt().coerceIn(2, activeW.coerceAtLeast(2))
+            val cropH = (activeH / z).toInt().coerceIn(2, activeH.coerceAtLeast(2))
+            val cropLeft = (activeW - cropW) / 2
+            val cropTop = (activeH - cropH) / 2
+
+            val cx = cropLeft + (sensorNormX.coerceIn(0f, 1f) * cropW).toInt()
+            val cy = cropTop + (sensorNormY.coerceIn(0f, 1f) * cropH).toInt()
+            val halfW = (cropW * 0.08f).toInt().coerceAtLeast(1)
+            val halfH = (cropH * 0.08f).toInt().coerceAtLeast(1)
+
+            val maxLeft = (cropLeft + cropW - 2).coerceAtLeast(cropLeft)
+            val maxTop = (cropTop + cropH - 2).coerceAtLeast(cropTop)
+            val left = (cx - halfW).coerceIn(cropLeft, maxLeft)
+            val top = (cy - halfH).coerceIn(cropTop, maxTop)
+            val w = (halfW * 2).coerceAtMost(cropLeft + cropW - left).coerceAtLeast(1)
+            val h = (halfH * 2).coerceAtMost(cropTop + cropH - top).coerceAtLeast(1)
+            return MeteringBounds(left, top, w, h)
+        }
     }
 }

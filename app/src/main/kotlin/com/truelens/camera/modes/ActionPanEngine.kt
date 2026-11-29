@@ -60,29 +60,20 @@ object ActionPanEngine {
             }
         } else graded
 
-        val out = ByteArrayOutputStream()
-        stamped.compress(Bitmap.CompressFormat.JPEG, 96, out)
-        stamped.recycle()
-
-        withContext(Dispatchers.IO) {
-            try {
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "TrueLens_ActionPan_$stamp.jpg")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val cr = context.contentResolver
-                val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
-                cr.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
-                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                cr.update(uri, done, null, null)
-                uri
-            } catch (_: Exception) {
-                null
-            }
+        val uri = withContext(Dispatchers.IO) {
+            com.truelens.camera.camera.MediaStorePhotoSaver.saveBitmap(
+                context = context,
+                bitmap = stamped,
+                prefix = "TrueLens_ActionPan",
+                quality = 96,
+                enableUltraHdr = true,
+                exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                    softwareTag = "TrueLens Action Pan"
+                )
+            )
         }
+        stamped.recycle()
+        uri
     }
 
     suspend fun applyActionPan(source: Bitmap, strength: Float): Bitmap = withContext(Dispatchers.Default) {

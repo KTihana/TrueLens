@@ -112,6 +112,15 @@ enum class AspectRatioMask(val label: String, val widthOverHeight: Float?) {
     XPAN("XPAN", 65f / 24f)
 }
 
+enum class DarkroomCropRatio(val label: String, val widthOverHeight: Float?) {
+    ORIGINAL("Orig", null),
+    SQUARE_1_1("1:1", 1f),
+    PORTRAIT_4_5("4:5", 4f / 5f),
+    CLASSIC_3_2("3:2", 2f / 3f),
+    WIDE_16_9("16:9", 9f / 16f),
+    XPAN("XPAN", 65f / 24f)
+}
+
 enum class SoloBurstCount(val count: Int, val label: String) {
     SINGLE(1, "1×"),
     BURST_3(3, "3×"),

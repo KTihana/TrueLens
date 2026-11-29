@@ -24,24 +24,74 @@ object UltraHdrEncoder {
 
     /**
      * Compresses [bitmap] to JPEG bytes, automatically attaching an Ultra HDR Gainmap on API 34+
-     * when [enableUltraHdr] is true and the scene contains genuine bright highlight headroom.
+     * when [enableUltraHdr] is true. If [measuredGainMap] (computed directly from a real `-1.75 EV`
+     * underexposed Optical HDR frame!) is supplied, uses those physically-measured highlight photons
+     * instead of estimating from 8-bit SDR!
      */
     fun compressJpegWithOptionalGainmap(
         bitmap: Bitmap,
         quality: Int = 96,
         enableUltraHdr: Boolean = true,
-        maxHdrBoost: Float = 2.4f
+        maxHdrBoost: Float = 2.4f,
+        measuredGainMap: FloatArray? = null,
+        measuredGainWidth: Int = 0,
+        measuredGainHeight: Int = 0
     ): ByteArray {
         val out = ByteArrayOutputStream()
         if (enableUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             try {
-                attachGainmapApi34(bitmap, maxHdrBoost)
+                if (measuredGainMap != null && measuredGainWidth >= 16 && measuredGainHeight >= 16 &&
+                    measuredGainMap.size >= measuredGainWidth * measuredGainHeight
+                ) {
+                    attachPrecomputedGainmapApi34(
+                        bitmap,
+                        measuredGainMap,
+                        measuredGainWidth,
+                        measuredGainHeight,
+                        maxHdrBoost
+                    )
+                } else {
+                    attachGainmapApi34(bitmap, maxHdrBoost)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Ultra HDR Gainmap skipped, falling back to standard JPEG: ${t.message}")
             }
         }
         bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(70, 100), out)
         return out.toByteArray()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun attachPrecomputedGainmapApi34(
+        source: Bitmap,
+        rawGain: FloatArray,
+        gw: Int,
+        gh: Int,
+        maxHdrBoost: Float
+    ) {
+        var highlightCount = 0
+        for (i in 0 until gw * gh) {
+            if (rawGain[i] > 0.12f) highlightCount++
+        }
+        if (highlightCount < (gw * gh) / 500) return
+
+        val gainAlpha = ByteArray(gw * gh) { i ->
+            (rawGain[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+        }
+        val gainBitmap = Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8)
+        gainBitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(gainAlpha))
+
+        val boost = maxHdrBoost.coerceIn(1.5f, 4.0f)
+        val gainmap = Gainmap(gainBitmap).apply {
+            setRatioMin(1f, 1f, 1f)
+            setRatioMax(boost, boost, boost)
+            setGamma(1f, 1f, 1f)
+            setEpsilonSdr(0.01f, 0.01f, 0.01f)
+            setEpsilonHdr(0.01f, 0.01f, 0.01f)
+            setMinDisplayRatioForHdrTransition(1f)
+            setDisplayRatioForFullHdr(boost)
+        }
+        source.gainmap = gainmap
     }
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -88,29 +138,11 @@ object UltraHdrEncoder {
         // Skip gainmap on dark/flat scenes with essentially zero highlights
         if (highlightCount < (gw * gh) / 400) return
 
-        // Smooth the gainmap with 2 fast separable 3x3 box passes so HDR transitions have zero halos
-        val tmp = FloatArray(gw * gh)
-        repeat(2) {
-            for (y in 0 until gh) {
-                val row = y * gw
-                for (x in 0 until gw) {
-                    val xL = (x - 1).coerceAtLeast(0)
-                    val xR = (x + 1).coerceAtMost(gw - 1)
-                    tmp[row + x] = (rawGain[row + xL] + rawGain[row + x] + rawGain[row + xR]) / 3f
-                }
-            }
-            for (y in 0 until gh) {
-                val rU = (y - 1).coerceAtLeast(0) * gw
-                val rC = y * gw
-                val rD = (y + 1).coerceAtMost(gh - 1) * gw
-                for (x in 0 until gw) {
-                    rawGain[rC + x] = (tmp[rU + x] + tmp[rC + x] + tmp[rD + x]) / 3f
-                }
-            }
-        }
+        // Smooth the gainmap with 2 fast separable 3x3 box passes via shared OpticalMath
+        val smoothed = OpticalMath.boxMeanFloat(OpticalMath.boxMeanFloat(rawGain, gw, gh, 1), gw, gh, 1)
 
         val gainAlpha = ByteArray(gw * gh) { i ->
-            (rawGain[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+            (smoothed[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
         }
         val gainBitmap = Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8)
         gainBitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(gainAlpha))

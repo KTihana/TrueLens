@@ -25,6 +25,27 @@ object BitmapGrader {
         val pixels = IntArray(width * height)
         source.getPixels(pixels, 0, width, 0, 0, width, height)
 
+        if (NativeOpticalEngine.isAvailable && width * height >= 4096) {
+            val params = floatArrayOf(
+                grade.exposure, grade.contrast, grade.highlights, grade.shadows, grade.whites, grade.blacks,
+                grade.temperature, grade.tint, grade.vibrance, grade.saturation, grade.clarity, grade.vignette, grade.grain,
+                grade.hslRedSat, grade.hslSkinLum, grade.hslGreenSat, grade.hslBlueSat, grade.hslBlueLum,
+                grade.curveShadows, grade.curveMidtones, grade.curveHighlights,
+                grade.halation, grade.lightLeakStyle.toFloat(), grade.lightLeakIntensity, grade.vhsRetro
+            )
+            NativeOpticalEngine.nativeApplyGrade(
+                pixels = pixels,
+                w = width,
+                h = height,
+                params = params,
+                lutData = lut?.data,
+                lutSize = lut?.size ?: 0
+            )
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, width, 0, 0, width, height)
+            }
+        }
+
         val exposureMult = 2.0f.pow(grade.exposure)
         val contrastFactor = 1.0f + grade.contrast * 0.85f
         val tempShift = grade.temperature * 0.22f
@@ -37,17 +58,16 @@ object BitmapGrader {
         val hasHsl = grade.hslRedSat != 0f || grade.hslSkinLum != 0f ||
             grade.hslGreenSat != 0f || grade.hslBlueSat != 0f || grade.hslBlueLum != 0f
         val hasCurve = grade.curveShadows != 0f || grade.curveMidtones != 0f || grade.curveHighlights != 0f
-        val lutRgb = FloatArray(3)
-
         val invW = 1.0f / max(1, width - 1)
         val invH = 1.0f / max(1, height - 1)
 
-        var seed = 0x1234567
-
-        for (y in 0 until height) {
-            val ny = y * invH - 0.5f
-            val rowOffset = y * width
-            for (x in 0 until width) {
+        OpticalMath.parallelForRows(height) { startY, endY ->
+            val lutRgb = FloatArray(3)
+            for (y in startY until endY) {
+                var seed = 0x1234567 xor (y * 2654435761L).toInt()
+                val ny = y * invH - 0.5f
+                val rowOffset = y * width
+                for (x in 0 until width) {
                 val idx = rowOffset + x
                 val px = pixels[idx]
                 var r = ((px ushr 16) and 0xFF) / 255.0f
@@ -193,12 +213,12 @@ object BitmapGrader {
                         }
                         2 -> {
                             val dx = (ux - 0.92f) * 1.3f; val dy = (uy - 0.88f) * 1.1f
-                            val w2 = kotlin.math.exp((-(dx * dx + dy * dy) * 5.2).toDouble()).toFloat()
+                            val w2 = kotlin.math.exp(-(dx * dx + dy * dy) * 5.2).toFloat()
                             lr = 1.0f * w2 * 0.78f; lg = 0.54f * w2 * 0.78f; lb = 0.12f * w2 * 0.78f
                         }
                         3 -> {
                             val diag = abs((ux * 0.85f + uy * 0.55f) - 0.36f)
-                            val w3 = kotlin.math.exp((-diag * diag * 16.0).toDouble()).toFloat()
+                            val w3 = kotlin.math.exp(-diag * diag * 16.0).toFloat()
                             lr = 0.98f * w3 * 0.58f; lg = 0.34f * w3 * 0.58f; lb = 0.52f * w3 * 0.58f
                         }
                         4 -> {
@@ -234,6 +254,7 @@ object BitmapGrader {
                 val gi = (g.coerceIn(0f, 1f) * 255.0f + 0.5f).toInt()
                 val bi = (b.coerceIn(0f, 1f) * 255.0f + 0.5f).toInt()
                 pixels[idx] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+            }
             }
         }
 
@@ -282,6 +303,44 @@ object BitmapGrader {
         val canvas = Canvas(out)
         canvas.drawBitmap(source, matrix, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
         return out
+    }
+
+    /**
+     * Complete Darkroom non-destructive geometry pipeline:
+     * 90° quarter turns -> horizontal mirror flip -> perspective keystone + fine rotate -> exact aspect-ratio crop.
+     * Shared identically by both live preview and full-resolution Darkroom export!
+     */
+    fun applyDarkroomGeometry(
+        source: Bitmap,
+        verticalTilt: Float,
+        horizontalTilt: Float,
+        rotationDeg: Float,
+        quarterTurns: Int = 0,
+        flipHorizontal: Boolean = false,
+        cropWidthOverHeight: Float? = null
+    ): Bitmap {
+        var cur = source
+        val turns = ((quarterTurns % 4) + 4) % 4
+        if (turns != 0 || flipHorizontal) {
+            val m = Matrix()
+            if (flipHorizontal) m.postScale(-1f, 1f)
+            if (turns != 0) m.postRotate(turns * 90f)
+            val transformed = Bitmap.createBitmap(cur, 0, 0, cur.width, cur.height, m, true)
+            if (cur !== source && transformed !== cur) cur.recycle()
+            cur = transformed
+        }
+
+        val straightened = applyKeystonePerspective(cur, verticalTilt, horizontalTilt, rotationDeg)
+        if (straightened !== cur && cur !== source) cur.recycle()
+        cur = straightened
+
+        val bounds = OpticalMath.computeAspectCropBounds(cur.width, cur.height, cropWidthOverHeight)
+        if (bounds != null) {
+            val cropped = Bitmap.createBitmap(cur, bounds.left, bounds.top, bounds.width, bounds.height)
+            if (cur !== source && cropped !== cur) cur.recycle()
+            cur = cropped
+        }
+        return cur
     }
 
     /**

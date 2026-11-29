@@ -1,27 +1,22 @@
 package com.truelens.camera.modes
 
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Environment
-import android.provider.MediaStore
 import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
+import com.truelens.camera.camera.MediaStorePhotoSaver
 import com.truelens.camera.grading.BitmapGrader
 import com.truelens.camera.grading.CubeLut
 import com.truelens.camera.grading.DateStampStyle
 import com.truelens.camera.grading.LightroomGrade
+import com.truelens.camera.grading.OpticalMath
 import com.truelens.camera.grading.PhotoFrameRenderer
-import com.truelens.camera.grading.UltraHdrEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.pow
 
@@ -76,34 +71,22 @@ object PortraitBokehEngine {
             }
         } else graded
 
-        val jpegBytes = UltraHdrEncoder.compressJpegWithOptionalGainmap(
-            bitmap = stamped,
-            quality = 96,
-            enableUltraHdr = true,
-            maxHdrBoost = 2.3f
-        )
-        stamped.recycle()
-
-        withContext(Dispatchers.IO) {
-            try {
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "TrueLens_Portrait_$stamp.jpg")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val cr = context.contentResolver
-                val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return@withContext null
-                cr.openOutputStream(uri)?.use { it.write(jpegBytes) }
-                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                cr.update(uri, done, null, null)
-                uri
-            } catch (_: Exception) {
-                null
-            }
+        val uri = withContext(Dispatchers.IO) {
+            MediaStorePhotoSaver.saveBitmap(
+                context = context,
+                bitmap = stamped,
+                prefix = "TrueLens_Portrait",
+                quality = 96,
+                enableUltraHdr = true,
+                maxHdrBoost = 2.3f,
+                exif = MediaStorePhotoSaver.ExifTelemetry(
+                    aperture = apertureF,
+                    softwareTag = "TrueLens Optical Portrait f/${String.format(java.util.Locale.US, "%.1f", apertureF)}"
+                )
+            )
         }
+        stamped.recycle()
+        uri
     }
 
     suspend fun applyPortraitBokeh(source: Bitmap, apertureF: Float): Bitmap = withContext(Dispatchers.Default) {
@@ -345,8 +328,7 @@ object PortraitBokehEngine {
     }
 
     /**
-     * He et al. (ECCV 2010) Fast Guided Filter for Hair & Edge Alpha Matting:
-     * Snaps soft ML segmentation boundaries tightly onto real luminance edges (hair, glasses, clothes).
+     * He et al. (ECCV 2010) Fast Guided Filter for Hair & Edge Alpha Matting (via shared [OpticalMath]).
      */
     internal fun refineMaskGuidedFilter(
         guidePx: IntArray,
@@ -358,57 +340,10 @@ object PortraitBokehEngine {
     ): FloatArray {
         val count = w * h
         if (w < 8 || h < 8 || guidePx.size < count || mask.size < count) return mask
-
         val guideI = FloatArray(count) { i ->
             val p = guidePx[i]
             (0.2126f * ((p shr 16) and 0xFF) + 0.7152f * ((p shr 8) and 0xFF) + 0.0722f * (p and 0xFF)) / 255f
         }
-        val ii = FloatArray(count) { i -> guideI[i] * guideI[i] }
-        val ip = FloatArray(count) { i -> guideI[i] * mask[i] }
-
-        val meanI = boxMeanFloat(guideI, w, h, radius)
-        val meanP = boxMeanFloat(mask, w, h, radius)
-        val corrI = boxMeanFloat(ii, w, h, radius)
-        val corrIP = boxMeanFloat(ip, w, h, radius)
-
-        val a = FloatArray(count)
-        val b = FloatArray(count)
-        for (i in 0 until count) {
-            val varI = (corrI[i] - meanI[i] * meanI[i]).coerceAtLeast(0f)
-            val covIP = corrIP[i] - meanI[i] * meanP[i]
-            val ai = covIP / (varI + eps)
-            a[i] = ai
-            b[i] = meanP[i] - ai * meanI[i]
-        }
-
-        val meanA = boxMeanFloat(a, w, h, radius)
-        val meanB = boxMeanFloat(b, w, h, radius)
-        return FloatArray(count) { i ->
-            (meanA[i] * guideI[i] + meanB[i]).coerceIn(0f, 1f)
-        }
-    }
-
-    private fun boxMeanFloat(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
-        val tmp = FloatArray(w * h)
-        val dst = FloatArray(w * h)
-        val invDiv = 1f / (2 * r + 1).toFloat()
-        for (y in 0 until h) {
-            val row = y * w
-            var sum = 0f
-            for (k in -r..r) sum += src[row + k.coerceIn(0, w - 1)]
-            for (x in 0 until w) {
-                tmp[row + x] = sum * invDiv
-                sum += src[row + (x + r + 1).coerceIn(0, w - 1)] - src[row + (x - r).coerceIn(0, w - 1)]
-            }
-        }
-        for (x in 0 until w) {
-            var sum = 0f
-            for (k in -r..r) sum += tmp[k.coerceIn(0, h - 1) * w + x]
-            for (y in 0 until h) {
-                dst[y * w + x] = sum * invDiv
-                sum += tmp[(y + r + 1).coerceIn(0, h - 1) * w + x] - tmp[(y - r).coerceIn(0, h - 1) * w + x]
-            }
-        }
-        return dst
+        return OpticalMath.guidedFilter(guideI, mask, w, h, radius, eps)
     }
 }

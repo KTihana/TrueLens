@@ -1,18 +1,28 @@
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
-  alias(libs.plugins.kotlin.serialization)
 }
 
 android {
   namespace = "com.truelens.camera"
   compileSdk = 36
+  ndkVersion = "27.1.12297006"
   defaultConfig {
     applicationId = "com.truelens.camera"
     minSdk = 29
     targetSdk = 36
-    versionCode = 7
-    versionName = "3.2"
+    versionCode = 8
+    versionName = "3.3"
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.22.1"
+    }
   }
 
   buildTypes {
@@ -74,6 +84,8 @@ dependencies {
   implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
   implementation("com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1")
   implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+  implementation("com.google.mlkit:language-id:17.0.6")
+  implementation("com.google.mlkit:translate:17.0.3")
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
   // Instrumented tests
@@ -89,9 +101,4 @@ dependencies {
   androidTestImplementation(libs.androidx.test.ext.junit)
   androidTestImplementation(libs.androidx.test.runner)
   androidTestImplementation(libs.androidx.test.espresso.core)
-
-  // Navigation
-  implementation(libs.androidx.navigation3.ui)
-  implementation(libs.androidx.navigation3.runtime)
-  implementation(libs.androidx.lifecycle.viewmodel.navigation3)
 }

@@ -131,19 +131,17 @@ object LongExposureEngine {
             blended
         }
 
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val out = ByteArrayOutputStream()
-        finalBmp.compress(Bitmap.CompressFormat.JPEG, 96, out)
+        val uri = com.truelens.camera.camera.MediaStorePhotoSaver.saveBitmap(
+            context = context,
+            bitmap = finalBmp,
+            prefix = "TrueLens_LongExp",
+            quality = 96,
+            enableUltraHdr = true,
+            exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                softwareTag = "TrueLens Long Exposure (${style.label})"
+            )
+        )
         finalBmp.recycle()
-
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "TrueLens_LongExp_$stamp.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return@withContext null
-        context.contentResolver.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
         uri
     }
 }

@@ -107,6 +107,12 @@ data class CameraUiState(
     val darkroomVerticalTilt: Float = 0f,
     val darkroomHorizontalTilt: Float = 0f,
     val darkroomRotationDeg: Float = 0f,
+    val darkroomQuarterTurns: Int = 0,
+    val darkroomFlipHorizontal: Boolean = false,
+    val darkroomCropRatio: com.truelens.camera.camera.DarkroomCropRatio = com.truelens.camera.camera.DarkroomCropRatio.ORIGINAL,
+    val darkroomLiveText: com.truelens.camera.modes.DetectedLiveText? = null,
+    val darkroomTranslation: com.truelens.camera.modes.LiveTranslationState? = null,
+    val isTranslatingDarkroom: Boolean = false,
     val darkroomFrameStyle: com.truelens.camera.grading.ExportFrameStyle = com.truelens.camera.grading.ExportFrameStyle.NONE,
     val darkroomDateStamp: com.truelens.camera.grading.DateStampStyle = com.truelens.camera.grading.DateStampStyle.OFF,
     val darkroomExif: com.truelens.camera.grading.PhotoExifSummary = com.truelens.camera.grading.PhotoExifSummary(),
@@ -135,11 +141,16 @@ data class CameraUiState(
     val detectedQr: com.truelens.camera.modes.DetectedQrCode? = null,
     val stickyQr: com.truelens.camera.modes.DetectedQrCode? = null,
     val detectedLiveText: com.truelens.camera.modes.DetectedLiveText? = null,
+    val liveTranslation: com.truelens.camera.modes.LiveTranslationState? = null,
+    val liveTranslateTargetLang: String = com.truelens.camera.modes.LiveTranslationEngine.defaultTargetLanguage(),
+    val liveTranslateAutoOverlay: Boolean = true,
+    val isLiveTranslationFrozen: Boolean = false,
     val isLiveTextSheetOpen: Boolean = false,
     val isNightStacking: Boolean = false,
     val nightStackProgress: Float = 0f,
     val isDarkLowLightScene: Boolean = false,
     val isPortraitProcessing: Boolean = false,
+    val opticalProcessingLabel: String? = null,
     val rackFocusNormX: Float = 0.5f,
     val rackFocusNormY: Float = 0.45f,
     val darkroomLiveVideoFile: java.io.File? = null,
@@ -187,8 +198,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val pinterestImporter = PinterestImporter(application)
     private val dualCameraController = com.truelens.camera.camera.DualCameraController(application)
     private val livePhotoController = com.truelens.camera.modes.LivePhotoController(application)
+    private val liveTranslationEngine = com.truelens.camera.modes.LiveTranslationEngine()
     private var pendingLivePhotoName: String? = null
     private var stickyQrClearJob: Job? = null
+    private var stickyTranslationClearJob: Job? = null
     private val viewfinderScanner = com.truelens.camera.modes.ViewfinderScannerController(
         onQrDetected = { qr ->
             if (qr != null) {
@@ -205,8 +218,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         },
         onTextDetected = { txt ->
-            _uiState.update { cur ->
-                if (cur.isLiveTextSheetOpen) cur else cur.copy(detectedLiveText = txt)
+            val snapshot = _uiState.value
+            if (snapshot.isLiveTextSheetOpen || snapshot.isLiveTranslationFrozen) return@ViewfinderScannerController
+            if (txt != null) {
+                stickyTranslationClearJob?.cancel()
+                _uiState.update { it.copy(detectedLiveText = txt) }
+                if (snapshot.liveTranslateAutoOverlay) {
+                    liveTranslationEngine.translateDetectedText(
+                        detected = txt,
+                        targetLangCode = snapshot.liveTranslateTargetLang,
+                        forceTranslateEvenIfSame = false
+                    ) { tr ->
+                        _uiState.update { cur ->
+                            if (cur.isLiveTextSheetOpen) cur else cur.copy(liveTranslation = tr)
+                        }
+                    }
+                }
+            } else {
+                _uiState.update { it.copy(detectedLiveText = null) }
+                stickyTranslationClearJob?.cancel()
+                stickyTranslationClearJob = viewModelScope.launch {
+                    delay(1400)
+                    _uiState.update { cur ->
+                        if (cur.detectedLiveText == null && !cur.isLiveTextSheetOpen) {
+                            cur.copy(liveTranslation = null)
+                        } else cur
+                    }
+                }
             }
         }
     )
@@ -229,7 +267,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val hTilt: Float,
         val rotDeg: Float,
         val frameStyle: com.truelens.camera.grading.ExportFrameStyle,
-        val dateStamp: com.truelens.camera.grading.DateStampStyle
+        val dateStamp: com.truelens.camera.grading.DateStampStyle,
+        val quarterTurns: Int = 0,
+        val flipHorizontal: Boolean = false,
+        val cropRatio: com.truelens.camera.camera.DarkroomCropRatio = com.truelens.camera.camera.DarkroomCropRatio.ORIGINAL
     )
     private val darkroomUndoStack = ArrayDeque<DarkroomSnapshot>()
     private val darkroomRedoStack = ArrayDeque<DarkroomSnapshot>()
@@ -306,6 +347,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(
                 floatingShutterX = appPrefs.getFloat("floatingShutterX", 0.80f).coerceIn(0.08f, 0.92f),
                 floatingShutterY = appPrefs.getFloat("floatingShutterY", 0.62f).coerceIn(0.12f, 0.88f),
+                liveTranslateTargetLang = appPrefs.getString(
+                    "liveTranslateTargetLang",
+                    com.truelens.camera.modes.LiveTranslationEngine.defaultTargetLanguage()
+                ) ?: com.truelens.camera.modes.LiveTranslationEngine.defaultTargetLanguage(),
                 settings = state.settings.copy(
                     captureFormat = capFmt,
                     gridOverlay = grid,
@@ -330,7 +375,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     astroLightPollutionClean = appPrefs.getBoolean("astroLightPollutionClean", true),
                     astroHotPixelClean = appPrefs.getBoolean("astroHotPixelClean", true),
                     doubleExpBlend = deBlend,
-                    actionPanStrength = appPrefs.getFloat("actionPanStrength", 0.65f).coerceIn(0.2f, 1.0f)
+                    actionPanStrength = appPrefs.getFloat("actionPanStrength", 0.65f).coerceIn(0.2f, 1.0f),
+                    opticalHdrEnabled = appPrefs.getBoolean("opticalHdrEnabled", false),
+                    ultraHdrEnabled = appPrefs.getBoolean("ultraHdrEnabled", true)
                 )
             )
         }
@@ -344,6 +391,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("autoNightPromptEnabled", s.autoNightPromptEnabled)
             .putBoolean("qrScannerEnabled", s.qrScannerEnabled)
             .putBoolean("liveTextEnabled", s.liveTextEnabled)
+            .putBoolean("opticalHdrEnabled", s.opticalHdrEnabled)
+            .putBoolean("ultraHdrEnabled", s.ultraHdrEnabled)
             .putBoolean("livePhotoEnabled", s.livePhotoEnabled)
             .putBoolean("shutterSoundEnabled", s.shutterSoundEnabled)
             .putBoolean("audioMeterEnabled", s.audioMeterEnabled)
@@ -442,6 +491,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         },
         onError = { msg ->
             showBanner(msg)
+        },
+        onProcessingStatus = { statusLabel ->
+            _uiState.update { it.copy(opticalProcessingLabel = statusLabel) }
         }
     )
 
@@ -473,6 +525,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         previewSurface?.let { surface ->
             defaultLens?.let { openLens(it, surface) }
         }
+    }
+
+    fun attachGlVideoSink(sink: TrueLensCameraEngine.GlVideoSurfaceSink?) {
+        cameraEngine.setGlVideoSurfaceSink(sink)
     }
 
     fun onPreviewSurfaceReady(surface: Surface) {
@@ -513,6 +569,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         dualCameraController.release()
         handsFreeController.release()
         viewfinderScanner.release()
+        liveTranslationEngine.release()
         livePhotoController.clearBuffer()
         audioMeterController.stop()
         videoMeterJob?.cancel()
@@ -1116,7 +1173,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 peakGyroDuringCapture = 0f
                 val frame = kotlinx.coroutines.suspendCancellableCoroutine<Bitmap?> { cont ->
                     cameraEngine.capturePanoramaFrame(_uiState.value.settings) { bmp ->
-                        if (cont.isActive) cont.resume(bmp) {}
+                        if (cont.isActive) cont.resumeWith(Result.success(bmp))
                     }
                 }
                 if (frame != null) {
@@ -1536,7 +1593,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 delay(200)
                 val frame = kotlinx.coroutines.suspendCancellableCoroutine<Bitmap?> { cont ->
                     cameraEngine.capturePanoramaFrame(_uiState.value.settings) { bmp ->
-                        if (cont.isActive) cont.resume(bmp) {}
+                        if (cont.isActive) cont.resumeWith(Result.success(bmp))
                     }
                 }
                 if (frame != null) collected.add(frame)
@@ -1755,7 +1812,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (elapsed % tl.intervalSeconds == 0) {
                     val frame = kotlinx.coroutines.suspendCancellableCoroutine<Bitmap?> { cont ->
                         cameraEngine.capturePanoramaFrame(_uiState.value.settings) { bmp ->
-                            if (cont.isActive) cont.resume(bmp) {}
+                            if (cont.isActive) cont.resumeWith(Result.success(bmp))
                         }
                     }
                     if (frame != null) timeLapseFrames.add(frame)
@@ -1867,6 +1924,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     darkroomVerticalTilt = 0f,
                     darkroomHorizontalTilt = 0f,
                     darkroomRotationDeg = 0f,
+                    darkroomQuarterTurns = 0,
+                    darkroomFlipHorizontal = false,
+                    darkroomCropRatio = com.truelens.camera.camera.DarkroomCropRatio.ORIGINAL,
+                    darkroomLiveText = null,
+                    darkroomTranslation = null,
+                    isTranslatingDarkroom = false,
                     darkroomFrameStyle = com.truelens.camera.grading.ExportFrameStyle.NONE,
                     darkroomDateStamp = com.truelens.camera.grading.DateStampStyle.OFF,
                     darkroomExif = exif,
@@ -2257,8 +2320,69 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleLiveText() {
         val next = !_uiState.value.settings.liveTextEnabled
         updateSettings { it.copy(liveTextEnabled = next) }
-        if (!next) _uiState.update { it.copy(detectedLiveText = null, isLiveTextSheetOpen = false) }
-        showBanner(if (next) "Live Text ON" else "Live Text OFF")
+        if (!next) {
+            stickyTranslationClearJob?.cancel()
+            _uiState.update { it.copy(detectedLiveText = null, liveTranslation = null, isLiveTextSheetOpen = false) }
+        }
+        showBanner(if (next) "Live Text & Auto Translate ON" else "Live Text OFF")
+    }
+
+    fun toggleLiveTranslateAutoOverlay() {
+        val next = !_uiState.value.liveTranslateAutoOverlay
+        _uiState.update {
+            it.copy(
+                liveTranslateAutoOverlay = next,
+                liveTranslation = if (next) it.liveTranslation else null
+            )
+        }
+        if (next) {
+            _uiState.value.detectedLiveText?.let { txt ->
+                liveTranslationEngine.translateDetectedText(txt, _uiState.value.liveTranslateTargetLang) { tr ->
+                    _uiState.update { it.copy(liveTranslation = tr) }
+                }
+            }
+        }
+        showBanner(if (next) "On-Screen Auto Translate ON" else "On-Screen Auto Translate Hidden")
+    }
+
+    fun setLiveTranslateTargetLang(langCode: String) {
+        appPrefs.edit().putString("liveTranslateTargetLang", langCode).apply()
+        _uiState.update { it.copy(liveTranslateTargetLang = langCode, liveTranslation = null) }
+        val txt = _uiState.value.detectedLiveText
+        if (txt != null) {
+            liveTranslationEngine.translateDetectedText(
+                detected = txt,
+                targetLangCode = langCode,
+                forceTranslateEvenIfSame = _uiState.value.isLiveTextSheetOpen || _uiState.value.isLiveTranslationFrozen
+            ) { tr ->
+                _uiState.update { it.copy(liveTranslation = tr) }
+            }
+        }
+        val darkTxt = _uiState.value.darkroomLiveText
+        if (darkTxt != null) {
+            _uiState.update { it.copy(darkroomTranslation = null) }
+            liveTranslationEngine.translateDetectedText(
+                detected = darkTxt,
+                targetLangCode = langCode,
+                forceTranslateEvenIfSame = true
+            ) { tr ->
+                _uiState.update { it.copy(darkroomTranslation = tr) }
+            }
+        }
+        val name = com.truelens.camera.modes.LiveTranslationEngine.languageDisplayName(langCode)
+        showBanner("Translate to $name")
+    }
+
+    fun toggleLiveTranslationFreeze() {
+        val next = !_uiState.value.isLiveTranslationFrozen
+        if (next) stickyTranslationClearJob?.cancel()
+        _uiState.update { it.copy(isLiveTranslationFrozen = next) }
+        showBanner(if (next) "Translation frozen on screen — tap Frozen to resume" else "Live Translation resumed")
+    }
+
+    fun dismissLiveTranslation() {
+        stickyTranslationClearJob?.cancel()
+        _uiState.update { it.copy(liveTranslation = null, isLiveTranslationFrozen = false) }
     }
 
     fun toggleLivePhoto() {
@@ -2289,8 +2413,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openLiveTextSheet() {
-        if (_uiState.value.detectedLiveText != null) {
-            _uiState.update { it.copy(isLiveTextSheetOpen = true) }
+        val txt = _uiState.value.detectedLiveText ?: return
+        _uiState.update { it.copy(isLiveTextSheetOpen = true) }
+        // Immediately ensure in-app translation is fresh when opening the sheet!
+        liveTranslationEngine.translateDetectedText(
+            detected = txt,
+            targetLangCode = _uiState.value.liveTranslateTargetLang,
+            forceTranslateEvenIfSame = true
+        ) { tr ->
+            _uiState.update { it.copy(liveTranslation = tr) }
         }
     }
 
@@ -2313,7 +2444,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewfinderScanner.analyzeFrame(
             bitmap = bitmap,
             scanQr = state.settings.qrScannerEnabled,
-            scanText = state.settings.liveTextEnabled
+            scanText = state.settings.liveTextEnabled && !state.isLiveTranslationFrozen
         )
     }
 
@@ -2598,24 +2729,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             ).also { if (it !== graded) graded.recycle() }
                         } else graded
 
-                        val out = ByteArrayOutputStream()
-                        stamped.compress(Bitmap.CompressFormat.JPEG, 95, out)
                         val thumb = Bitmap.createScaledBitmap(stamped, 240, (240 * stamped.height / stamped.width.coerceAtLeast(1)).coerceAtLeast(1), true)
+                        val uri = com.truelens.camera.camera.MediaStorePhotoSaver.saveBitmap(
+                            context = getApplication(),
+                            bitmap = stamped,
+                            prefix = "TrueLens_Dual",
+                            quality = 96,
+                            enableUltraHdr = s.settings.ultraHdrEnabled,
+                            exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                                softwareTag = "TrueLens Dual Reaction"
+                            )
+                        )
                         stamped.recycle()
-
-                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                        val values = ContentValues().apply {
-                            put(MediaStore.Images.Media.DISPLAY_NAME, "TrueLens_Dual_$stamp.jpg")
-                            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-                            put(MediaStore.Images.Media.IS_PENDING, 1)
-                        }
-                        val cr = getApplication<Application>().contentResolver
-                        val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                         if (uri != null) {
-                            cr.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
-                            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                            cr.update(uri, done, null, null)
                             _uiState.update { it.copy(lastThumbnail = thumb, lastThumbnailIsVideo = false) }
                         }
                         uri
@@ -2637,7 +2763,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun captureSingleMemoryBitmap(): Bitmap? =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             cameraEngine.capturePanoramaFrame(_uiState.value.settings) { bmp ->
-                if (cont.isActive) cont.resume(bmp) {}
+                if (cont.isActive) cont.resumeWith(Result.success(bmp))
             }
         }
 
@@ -2696,7 +2822,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 s.darkroomHorizontalTilt,
                 s.darkroomRotationDeg,
                 s.darkroomFrameStyle,
-                s.darkroomDateStamp
+                s.darkroomDateStamp,
+                s.darkroomQuarterTurns,
+                s.darkroomFlipHorizontal,
+                s.darkroomCropRatio
             )
         )
         if (darkroomUndoStack.size > 30) darkroomUndoStack.removeFirst()
@@ -2713,7 +2842,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cur.darkroomHorizontalTilt,
                 cur.darkroomRotationDeg,
                 cur.darkroomFrameStyle,
-                cur.darkroomDateStamp
+                cur.darkroomDateStamp,
+                cur.darkroomQuarterTurns,
+                cur.darkroomFlipHorizontal,
+                cur.darkroomCropRatio
             )
         )
         val prev = darkroomUndoStack.removeLast()
@@ -2725,6 +2857,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 darkroomRotationDeg = prev.rotDeg,
                 darkroomFrameStyle = prev.frameStyle,
                 darkroomDateStamp = prev.dateStamp,
+                darkroomQuarterTurns = prev.quarterTurns,
+                darkroomFlipHorizontal = prev.flipHorizontal,
+                darkroomCropRatio = prev.cropRatio,
                 canUndoDarkroom = darkroomUndoStack.isNotEmpty(),
                 canRedoDarkroom = darkroomRedoStack.isNotEmpty()
             )
@@ -2742,7 +2877,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cur.darkroomHorizontalTilt,
                 cur.darkroomRotationDeg,
                 cur.darkroomFrameStyle,
-                cur.darkroomDateStamp
+                cur.darkroomDateStamp,
+                cur.darkroomQuarterTurns,
+                cur.darkroomFlipHorizontal,
+                cur.darkroomCropRatio
             )
         )
         val next = darkroomRedoStack.removeLast()
@@ -2754,6 +2892,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 darkroomRotationDeg = next.rotDeg,
                 darkroomFrameStyle = next.frameStyle,
                 darkroomDateStamp = next.dateStamp,
+                darkroomQuarterTurns = next.quarterTurns,
+                darkroomFlipHorizontal = next.flipHorizontal,
+                darkroomCropRatio = next.cropRatio,
                 canUndoDarkroom = darkroomUndoStack.isNotEmpty(),
                 canRedoDarkroom = darkroomRedoStack.isNotEmpty()
             )
@@ -2824,7 +2965,115 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeDarkroom() {
         openedDarkroomFromGallery = false
-        _uiState.update { it.copy(isDarkroomOpen = false, isGalleryOpen = true) }
+        _uiState.update {
+            it.copy(
+                isDarkroomOpen = false,
+                isGalleryOpen = true,
+                darkroomLiveText = null,
+                darkroomTranslation = null,
+                isTranslatingDarkroom = false
+            )
+        }
+    }
+
+    fun rotateDarkroom90() {
+        pushDarkroomUndoSnapshot(force = true)
+        _uiState.update {
+            it.copy(
+                darkroomQuarterTurns = (it.darkroomQuarterTurns + 1) % 4,
+                canUndoDarkroom = darkroomUndoStack.isNotEmpty(),
+                canRedoDarkroom = darkroomRedoStack.isNotEmpty()
+            )
+        }
+        recomputeDarkroomPreview()
+    }
+
+    fun flipDarkroomHorizontal() {
+        pushDarkroomUndoSnapshot(force = true)
+        _uiState.update {
+            it.copy(
+                darkroomFlipHorizontal = !it.darkroomFlipHorizontal,
+                canUndoDarkroom = darkroomUndoStack.isNotEmpty(),
+                canRedoDarkroom = darkroomRedoStack.isNotEmpty()
+            )
+        }
+        recomputeDarkroomPreview()
+    }
+
+    fun setDarkroomCropRatio(ratio: com.truelens.camera.camera.DarkroomCropRatio) {
+        pushDarkroomUndoSnapshot(force = true)
+        _uiState.update {
+            it.copy(
+                darkroomCropRatio = ratio,
+                canUndoDarkroom = darkroomUndoStack.isNotEmpty(),
+                canRedoDarkroom = darkroomRedoStack.isNotEmpty()
+            )
+        }
+        recomputeDarkroomPreview()
+    }
+
+    /** Recognizes text on the currently open Darkroom photo and translates it 100% in-app! */
+    fun translateDarkroomPhoto() {
+        val state = _uiState.value
+        val bmp = state.darkroomGradedBitmap ?: state.darkroomSourceBitmap ?: return
+        if (state.isTranslatingDarkroom) return
+        _uiState.update { it.copy(isTranslatingDarkroom = true) }
+        val recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(
+            com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS
+        )
+        val input = com.google.mlkit.vision.common.InputImage.fromBitmap(bmp, 0)
+        val w = bmp.width.coerceAtLeast(1).toFloat()
+        val h = bmp.height.coerceAtLeast(1).toFloat()
+        recognizer.process(input)
+            .addOnSuccessListener { visionText ->
+                val blocks = visionText.textBlocks.mapNotNull { blk ->
+                    val cleaned = blk.text.trim()
+                    val box = blk.boundingBox
+                    if (cleaned.length < 2 || box == null) null
+                    else com.truelens.camera.modes.LiveTextBlock(
+                        text = cleaned,
+                        normalizedBox = android.graphics.RectF(
+                            (box.left / w).coerceIn(0f, 1f),
+                            (box.top / h).coerceIn(0f, 1f),
+                            (box.right / w).coerceIn(0f, 1f),
+                            (box.bottom / h).coerceIn(0f, 1f)
+                        )
+                    )
+                }.take(10)
+                val info = com.truelens.camera.modes.ViewfinderScannerController.extractLiveTextInfo(
+                    visionText.text,
+                    blocks
+                )
+                if (info == null) {
+                    _uiState.update { it.copy(isTranslatingDarkroom = false) }
+                    showBanner("No readable text found in this photo")
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isTranslatingDarkroom = false,
+                            darkroomLiveText = info,
+                            darkroomTranslation = null
+                        )
+                    }
+                    liveTranslationEngine.translateDetectedText(
+                        detected = info,
+                        targetLangCode = _uiState.value.liveTranslateTargetLang,
+                        forceTranslateEvenIfSame = true
+                    ) { tr ->
+                        _uiState.update { it.copy(darkroomTranslation = tr) }
+                    }
+                }
+                recognizer.close()
+            }
+            .addOnFailureListener {
+                _uiState.update { it.copy(isTranslatingDarkroom = false) }
+                showBanner("Photo text scan unavailable on this device")
+                recognizer.close()
+            }
+    }
+
+    fun closeDarkroomTranslation() {
+        _uiState.update { it.copy(darkroomLiveText = null, darkroomTranslation = null) }
     }
 
     fun updateDarkroomGrade(transform: (LightroomGrade) -> LightroomGrade) {
@@ -2859,11 +3108,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val src = state.darkroomSourceBitmap ?: return
         darkroomPreviewJob?.cancel()
         darkroomPreviewJob = viewModelScope.launch(Dispatchers.Default) {
-            val straightened = BitmapGrader.applyKeystonePerspective(
-                src,
-                state.darkroomVerticalTilt,
-                state.darkroomHorizontalTilt,
-                state.darkroomRotationDeg
+            val straightened = BitmapGrader.applyDarkroomGeometry(
+                source = src,
+                verticalTilt = state.darkroomVerticalTilt,
+                horizontalTilt = state.darkroomHorizontalTilt,
+                rotationDeg = state.darkroomRotationDeg,
+                quarterTurns = state.darkroomQuarterTurns,
+                flipHorizontal = state.darkroomFlipHorizontal,
+                cropWidthOverHeight = state.darkroomCropRatio.widthOverHeight
             )
             val graded = BitmapGrader.applyGrade(straightened, state.darkroomGrade, state.activeLut)
             if (straightened !== src) straightened.recycle()
@@ -2895,8 +3147,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val fullBmp = com.truelens.camera.camera.ExifBitmapLoader.loadFull(getApplication(), uri)
                         ?: return@withContext false
                     val s = _uiState.value
-                    val straightened = BitmapGrader.applyKeystonePerspective(
-                        fullBmp, s.darkroomVerticalTilt, s.darkroomHorizontalTilt, s.darkroomRotationDeg
+                    val straightened = BitmapGrader.applyDarkroomGeometry(
+                        source = fullBmp,
+                        verticalTilt = s.darkroomVerticalTilt,
+                        horizontalTilt = s.darkroomHorizontalTilt,
+                        rotationDeg = s.darkroomRotationDeg,
+                        quarterTurns = s.darkroomQuarterTurns,
+                        flipHorizontal = s.darkroomFlipHorizontal,
+                        cropWidthOverHeight = s.darkroomCropRatio.widthOverHeight
                     )
                     if (straightened !== fullBmp) fullBmp.recycle()
                     val graded = BitmapGrader.applyGrade(straightened, grade, s.activeLut)
@@ -2912,24 +3170,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         ).also { if (it !== stamped) stamped.recycle() }
                     } else stamped
 
-                    val out = ByteArrayOutputStream()
-                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                    val outUri = com.truelens.camera.camera.MediaStorePhotoSaver.saveBitmap(
+                        context = getApplication(),
+                        bitmap = finalBmp,
+                        prefix = "TrueLens_Edit",
+                        quality = 96,
+                        enableUltraHdr = s.settings.ultraHdrEnabled && s.darkroomFrameStyle == com.truelens.camera.grading.ExportFrameStyle.NONE,
+                        timestampMs = s.darkroomExif.dateTakenMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                            softwareTag = "TrueLens Darkroom"
+                        )
+                    )
                     finalBmp.recycle()
-
-                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                    val values = ContentValues().apply {
-                        put(MediaStore.Images.Media.DISPLAY_NAME, "TrueLens_Edit_$stamp.jpg")
-                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-                        put(MediaStore.Images.Media.IS_PENDING, 1)
-                    }
-                    val cr = getApplication<Application>().contentResolver
-                    val outUri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                        ?: return@withContext false
-                    cr.openOutputStream(outUri)?.use { it.write(out.toByteArray()) }
-                    val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                    cr.update(outUri, done, null, null)
-                    true
+                    outUri != null
                 } catch (_: Exception) {
                     false
                 }

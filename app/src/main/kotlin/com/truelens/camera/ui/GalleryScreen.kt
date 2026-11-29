@@ -45,6 +45,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Checklist
@@ -60,8 +62,6 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.exifinterface.media.ExifInterface
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -836,7 +836,7 @@ private fun GalleryVideoPlayerOverlay(
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
                             Icon(
-                                imageVector = if (muteExportAudio) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                imageVector = if (muteExportAudio) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                 contentDescription = "Mute Audio",
                                 tint = if (muteExportAudio) TrueLensPalette.RecordCoral else Color.White,
                                 modifier = Modifier.size(14.dp)
@@ -1068,8 +1068,12 @@ private fun GalleryTile(
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val bmp by produceState<Bitmap?>(initialValue = null, item.uri) {
-        value = loadMediaThumbnail(context, item.uri, item.isVideo, 360)
+    val cacheKey = "${item.uri}#360"
+    val cachedThumb = remember(cacheKey) { galleryThumbCache.get(cacheKey)?.takeIf { !it.isRecycled } }
+    val bmp by produceState<Bitmap?>(initialValue = cachedThumb, item.uri) {
+        if (value == null) {
+            value = loadMediaThumbnail(context, item.uri, item.isVideo, 360)
+        }
     }
 
     val badge = when {
@@ -1261,42 +1265,55 @@ private fun formatDurationMs(durationMs: Long): String {
     return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
+private val galleryThumbCache = object : android.util.LruCache<String, Bitmap>(16 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int =
+        (value.allocationByteCount / 1024).coerceAtLeast(1)
+}
+
 internal suspend fun loadMediaThumbnail(
     context: Context,
     uri: Uri,
     isVideo: Boolean,
     maxDim: Int = 360
 ): Bitmap? = withContext(Dispatchers.IO) {
-    if (!isVideo) {
-        return@withContext com.truelens.camera.camera.ExifBitmapLoader.loadScaled(context, uri, maxDim)
-    }
-    try {
-        context.contentResolver.loadThumbnail(uri, Size(maxDim, maxDim), null)
-    } catch (_: Exception) {
-        val retriever = MediaMetadataRetriever()
+    val cacheKey = "$uri#$maxDim"
+    galleryThumbCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+
+    val loaded = if (!isVideo) {
+        com.truelens.camera.camera.ExifBitmapLoader.loadScaled(context, uri, maxDim)
+    } else {
         try {
-            retriever.setDataSource(context, uri)
-            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime
-            if (raw != null && maxOf(raw.width, raw.height) > maxDim) {
-                val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
-                val w = (raw.width * scale).toInt().coerceAtLeast(1)
-                val h = (raw.height * scale).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(raw, w, h, true).also {
-                    if (it !== raw) raw.recycle()
-                }
-            } else {
-                raw
-            }
+            context.contentResolver.loadThumbnail(uri, Size(maxDim, maxDim), null)
         } catch (_: Exception) {
-            null
-        } finally {
+            val retriever = MediaMetadataRetriever()
             try {
-                retriever.release()
+                retriever.setDataSource(context, uri)
+                val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                if (raw != null && maxOf(raw.width, raw.height) > maxDim) {
+                    val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
+                    val w = (raw.width * scale).toInt().coerceAtLeast(1)
+                    val h = (raw.height * scale).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(raw, w, h, true).also {
+                        if (it !== raw) raw.recycle()
+                    }
+                } else {
+                    raw
+                }
             } catch (_: Exception) {
+                null
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Exception) {
+                }
             }
         }
     }
+    if (loaded != null && !loaded.isRecycled) {
+        galleryThumbCache.put(cacheKey, loaded)
+    }
+    loaded
 }
 
 internal suspend fun queryTrueLensGallery(

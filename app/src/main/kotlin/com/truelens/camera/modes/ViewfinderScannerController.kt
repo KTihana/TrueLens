@@ -25,12 +25,18 @@ data class DetectedQrCode(
     val detectedAtMs: Long = System.currentTimeMillis()
 )
 
+data class LiveTextBlock(
+    val text: String,
+    val normalizedBox: RectF
+)
+
 data class DetectedLiveText(
     val fullText: String,
     val firstUrl: String? = null,
     val firstPhone: String? = null,
     val firstEmail: String? = null,
     val lineCount: Int = 0,
+    val blocks: List<LiveTextBlock> = emptyList(),
     val detectedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -144,9 +150,9 @@ class ViewfinderScannerController(
             }
         }
 
-        fun extractLiveTextInfo(rawText: String): DetectedLiveText? {
+        fun extractLiveTextInfo(rawText: String, blocks: List<LiveTextBlock> = emptyList()): DetectedLiveText? {
             val cleaned = rawText.trim()
-            if (cleaned.length < 4) return null
+            if (cleaned.length < 3) return null
             val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
             if (lines.isEmpty()) return null
             return DetectedLiveText(
@@ -154,7 +160,8 @@ class ViewfinderScannerController(
                 firstUrl = URL_REGEX.find(cleaned)?.value,
                 firstEmail = EMAIL_REGEX.find(cleaned)?.value,
                 firstPhone = PHONE_REGEX.find(cleaned)?.value?.trim(),
-                lineCount = lines.size
+                lineCount = lines.size,
+                blocks = blocks
             )
         }
     }
@@ -236,7 +243,21 @@ class ViewfinderScannerController(
             busyText = true
             textRecognizer.process(input)
                 .addOnSuccessListener { visionText ->
-                    onTextDetected(extractLiveTextInfo(visionText.text))
+                    val spatialBlocks = visionText.textBlocks.mapNotNull { blk ->
+                        val t = blk.text.trim()
+                        val box = blk.boundingBox
+                        if (t.length < 2 || box == null) return@mapNotNull null
+                        LiveTextBlock(
+                            text = t,
+                            normalizedBox = RectF(
+                                (box.left / w).coerceIn(0f, 1f),
+                                (box.top / h).coerceIn(0f, 1f),
+                                (box.right / w).coerceIn(0f, 1f),
+                                (box.bottom / h).coerceIn(0f, 1f)
+                            )
+                        )
+                    }.take(8)
+                    onTextDetected(extractLiveTextInfo(visionText.text, spatialBlocks))
                 }
                 .addOnFailureListener { e ->
                     Log.w(TAG, "Live Text skipped: ${e.message}")

@@ -94,18 +94,15 @@ object FocusStacker {
         uri
     }
 
-    private fun saveJpeg(context: Context, bitmap: Bitmap, prefix: String): Uri? {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "${prefix}_$stamp.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TrueLens")
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return null
-        context.contentResolver.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
-        return uri
-    }
+    private fun saveJpeg(context: Context, bitmap: Bitmap, prefix: String): Uri? =
+        com.truelens.camera.camera.MediaStorePhotoSaver.saveBitmap(
+            context = context,
+            bitmap = bitmap,
+            prefix = prefix,
+            quality = 96,
+            enableUltraHdr = true,
+            exif = com.truelens.camera.camera.MediaStorePhotoSaver.ExifTelemetry(
+                softwareTag = "TrueLens Macro Focus Stack"
+            )
+        )
 }
